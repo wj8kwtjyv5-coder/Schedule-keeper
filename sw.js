@@ -1,5 +1,5 @@
-const CACHE = "sk-v7";
-const ASSETS = ["/", "/index.html", "/manifest.json", "/vendor/preact.module.js", "/vendor/hooks.module.js", "/vendor/htm.module.js", "/vendor/htm-preact.module.js"];
+const CACHE = "sk-v8";
+const ASSETS = ["/", "/index.html", "/manifest.json", "/planner.js", "/vendor/preact.module.js", "/vendor/hooks.module.js", "/vendor/htm.module.js", "/vendor/htm-preact.module.js"];
 
 self.addEventListener("install", e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)));
@@ -14,12 +14,8 @@ self.addEventListener("activate", e => {
 });
 
 self.addEventListener("fetch", e => {
-  // Network-first for API calls, cache-first for assets
   const url = new URL(e.request.url);
-  if (url.pathname.startsWith("/api/")) {
-    e.respondWith(fetch(e.request).catch(() => new Response("{}", { headers: { "Content-Type": "application/json" } })));
-    return;
-  }
+  if (url.pathname.startsWith("/api/") || e.request.method !== "GET") return;
   // Network-first for the app page so updates arrive without a cache bump; cached copy when offline
   if (e.request.mode === "navigate") {
     e.respondWith(
@@ -27,6 +23,16 @@ self.addEventListener("fetch", e => {
         if (res.ok) { const clone = res.clone(); caches.open(CACHE).then(c => c.put("/index.html", clone)); }
         return res;
       }).catch(() => caches.match("/index.html").then(r => r || caches.match("/")))
+    );
+    return;
+  }
+  // The planner changes with the app page, so it has to be just as fresh
+  if (url.pathname === "/planner.js") {
+    e.respondWith(
+      fetch(e.request).then(res => {
+        if (res.ok) { const clone = res.clone(); caches.open(CACHE).then(c => c.put("/planner.js", clone)); }
+        return res;
+      }).catch(() => caches.match("/planner.js"))
     );
     return;
   }
@@ -49,8 +55,8 @@ self.addEventListener("message", e => {
     e.waitUntil(
       self.registration.showNotification(e.data.title, {
         body:   e.data.body  || "",
-        icon:   "/icons/icon-192.png",
-        badge:  "/icons/icon-192.png",
+        icon:   "/icon-192.png",
+        badge:  "/icon-192.png",
         tag:    e.data.tag   || "sk-notif",
         silent: false,
         data:   e.data.data  || {},

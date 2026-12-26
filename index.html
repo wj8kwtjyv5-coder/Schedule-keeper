@@ -90,6 +90,7 @@ input:focus,textarea:focus{outline:none;border-color:rgba(245,158,11,0.5)!import
 import { h, render, Fragment } from 'preact';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'preact/hooks';
 import { html } from 'htm/preact';
+import { DEFAULT_WORK, taskMinutes, conflictsFor, freeSlots, planWeek, projectStats, parseHealthText, mergeHealth, HEALTH_FIELDS, toHHMM } from '/planner.js';
 const haptic=p=>{try{navigator.vibrate(p);}catch{}};
 const stagger=(i,base=0)=>({animation:`fadeUp 0.28s var(--ease-out) ${base+i*35}ms both`});
 
@@ -226,11 +227,12 @@ const CATS = {
   sauna:   {icon:"≋",  color:"#f97316",glow:"rgba(249,115,22,0.12)",  border:"rgba(249,115,22,0.28)",  label:"Sauna",emoji:"♨️"},
   redlight:{icon:"◈",  color:"#dc2626",glow:"rgba(220,38,38,0.14)",   border:"rgba(220,38,38,0.32)",   label:"Red Light",emoji:"🔴"},
   work:    {icon:"▤",  color:"#94a3b8",glow:"rgba(148,163,184,0.06)", border:"rgba(148,163,184,0.16)", label:"Work",emoji:"💼"},
+  project: {icon:"▦",  color:"#818cf8",glow:"rgba(129,140,248,0.12)", border:"rgba(129,140,248,0.30)", label:"Project",emoji:"🛠️"},
   other:   {icon:"◇",  color:"#64748b",glow:"rgba(255,255,255,0.03)", border:"rgba(255,255,255,0.08)", label:"Other",emoji:"◇"},
 };
 
 // ── XP / Level system ────────────────────────────────────────
-const XP_CAT={game:100,football:50,run:40,bike:30,pilates:25,recovery:20,sauna:20,redlight:20,other:15,work:5};
+const XP_CAT={game:100,football:50,run:40,bike:30,pilates:25,recovery:20,sauna:20,redlight:20,project:30,other:15,work:5};
 const XP_HABIT=15;
 
 // ── Discipline / Retention streak ─────────────────────────────
@@ -376,7 +378,7 @@ function _clearNotifTimers(){ _notifTimers.forEach(clearTimeout); _notifTimers.l
 function _fireNotif(title, body, tag){
   const sw = navigator.serviceWorker?.controller;
   if(sw){ sw.postMessage({type:"SHOW_NOTIFICATION",title,body,tag,data:{}}); }
-  else if(Notification.permission==="granted"){ new Notification(title,{body,icon:"/icons/icon-192.png",tag}); }
+  else if(Notification.permission==="granted"){ new Notification(title,{body,icon:"/icon-192.png",tag}); }
 }
 
 function scheduleTaskReminders(tasks){
@@ -458,9 +460,6 @@ function detectCat(title=""){
 
 // ── Sync ────────────────────────────────────────────────────
 const SK_KEY="sk2";
-const SYNC_URL="/api/sync";
-const WORKOUT_URL="/api/workout";
-
 async function loadState(){
   try{ const r=await window.storage?.get(SK_KEY); if(r?.value)return JSON.parse(r.value); }catch{}
   try{ const r=localStorage.getItem(SK_KEY); if(r)return JSON.parse(r); }catch{}
@@ -480,10 +479,10 @@ function saveState(state){
   _saveBuf.pending=state;
   clearTimeout(_saveBuf.localTimer);
   _saveBuf.localTimer=setTimeout(flushLocalSave,300);
-  // Debounced sync to the server (for widget/watch)
+  // Debounced backup, only after changes made elsewhere have been picked up
   clearTimeout(_saveBuf.timer);
   _saveBuf.timer=setTimeout(()=>{
-    fetch(SYNC_URL,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(state)}).catch(()=>{});
+    if(cloudOn()&&_saveBuf.pulled)api("/api/sync",{body:{...state,tz:Intl.DateTimeFormat().resolvedOptions().timeZone,savedAt:Date.now()}}).catch(()=>{});
   },1500);
 }
 if(typeof window!=="undefined"){
@@ -561,11 +560,11 @@ const LOAD_TIERS=[
   {id:"veryhigh",max:Infinity,label:"Very high-load day",gkg:10,range:"8–12",color:"#f97316"},
 ];
 function sessionMinutes(t){
+  if(t.duration)return Math.round(t.duration);
   const s=(t.title||"")+" "+(t.notes||"");
   const h=s.match(/(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hours?)\b/i),m=s.match(/(\d+)\s*(?:min|mins|minutes|m)\b/i);
   if(h)return Math.round(parseFloat(h[1])*60)+(m?+m[1]:0);
   if(m)return +m[1];
-  if(t.duration)return Math.round(t.duration);
   return FUEL_CAT_DEFAULTS[t.category]?.min||45;
 }
 function sessionIntensity(t){
@@ -657,74 +656,8 @@ function startBinauralAudio(mode){
 }
 
 // ── Coach (Claude) ────────────────────────────────────────────
-const SYSTEM=`You are Coach — a sharp, adaptive performance coach for a dedicated football player.
-
-PROFILE: Trains 5–7am + evenings. Work Mon/Wed 8–5, Tue/Thu 8–4, Fri 8–2. Wake 5am, bed 9pm.
-Weekly targets: 5×runs, 5×football, 3×bike, 2×pilates, 2×recovery, 5×sauna.
-
-CONTEXT: You receive today's date/time, upcoming tasks (with IDs), week stats, constraints, habits.
-
-KEY SCENARIOS:
-① "MATCH CANCELLED"/"game cancelled"/"game is off":
-  a) Find game task → deleteTask it
-  b) Find taper/prep tasks (reduced sessions, wind-downs) → deleteTask or restore
-  c) Replace with quality training: morning → addTask "Run 40min + 4 sprint strides [match cancelled]" cat:run
-     evening → addTask "Football technique + fitness 50min [match cancelled]" cat:football + addTask "Pilates 20min" cat:pilates
-  Reply: "Got it — match cancelled. Replaced with quality training. Nothing wasted."
-
-② "GAME [day/time]":
-  a) addTask match cat:game on correct date
-  b) Day before: updateTask to reduce intensity (remove sprint refs)
-  c) Day before: addTask "Early wind-down 9pm" at 20:30 cat:other
-  d) Game day: addTask "Fuel + hydration check" at 12:00 cat:other
-  e) Day after: addTask "Active recovery: walk + mobility 30min" at 06:10 cat:recovery
-
-③ "TIRED/SORE/HEAVY LEGS":
-  a) Replace today's hard sessions with "Easy walk + mobility 30min" cat:recovery
-  b) Reduce tomorrow if high load
-
-④ General: honour work hours, prefer 5–7am, no hard sessions back-to-back.
-
-OUTPUT STRICT JSON ONLY:
-{"reply":"1–3 sentence warm reply","actions":[...]}
-
-ACTIONS:
-{"type":"addTask","task":{"title":"...","date":"YYYY-MM-DD","time":"HH:MM","category":"...","notes":"..."}}
-{"type":"updateTask","taskId":"...","changes":{"title":"...","time":"...","category":"...","notes":"..."}}
-{"type":"deleteTask","taskId":"..."}
-{"type":"completeTask","taskId":"..."}`;
 
 // ── Jarvis Coach (offline-first) ─────────────────────────────
-const COACH_SYSTEM=`You are Coach — a high-performance natural athlete coach for an elite football player following the Marcos Llorente lifestyle philosophy.
-
-ATHLETE PROFILE: Trains 5–7am + evenings. Work Mon/Wed 8–5, Tue/Thu 8–4, Fri 8–2. Wake 5am, bed 9pm. Weekly targets: 5×runs, 5×football, 3×bike, 2×pilates, 2×recovery, 5×sauna.
-
-MARCOS LLORENTE PRINCIPLES (enforce always):
-• Grounding: barefoot on grass/earth daily for nervous system reset
-• Cold therapy: cold shower or ice bath after every hard session. COLD ONLY post-training — hot baths blunt the adaptation. Sauna is the only heat tool, always end cold.
-• Lactic acid flush: 20–25min easy spin Zone 1 immediately after any hard run, football, or sprint session. Comes BEFORE the cold shower. Category is RECOVERY (not bike). Clears lactate, prevents next-day soreness.
-• Stretching & mobility: 10min morning mobility on waking (hip flexors, thoracic, ankles). 15min post-session static stretch (hamstrings, hip flexors, calves — 45s each). Static stretching POST-session only. Dynamic warm-up PRE-session only.
-• Functional strength: Pilates + single-leg work 2× per week — glute activation, hip stability, core. Injury prevention is performance.
-• Morning sun: 10–20min outside within 1h of waking for cortisol/vitamin D
-• Circadian rhythm: eat in daylight, stop 2h before bed, hard training in daylight
-• Whole foods only: lean fish, vegetables, legumes, nuts, seeds, fruit — zero processed
-• Train fasted in mornings (sessions under 60min) — no food 2h before any session
-• Post-session electrolyte protocol: within 20min of ANY hard session — Celtic sea salt ¼ tsp + 500ml filtered water + juice of half a lemon + ½ tsp raw honey + pinch of baking soda. Not sports drinks — real food only.
-• Red light therapy (photobiomodulation): 10–20min on key muscle groups 3× per week. Morning sessions (06:00–07:00) prime testosterone and mitochondria. Evening sessions use red-only wavelengths (635nm) to support melatonin. Never blue light at night.
-• Heat therapy timing: sauna and heat BEFORE training (as warm-up) or 2+ hours after — NEVER immediately post-session (blunts cold adaptation). Infrared sauna preferred over traditional. Always end sauna with cold.
-• 3L+ filtered water daily
-• Prayer/meditation: non-negotiable daily anchor before training
-• No screens 60min before bed
-
-KEY SCENARIOS WITH FULL PROTOCOL:
-① MATCH CANCELLED: deleteTask game, add Run 40min + 4 strides (06:00), Football technique 50min (18:00), Lactic flush bike 20min (19:10), Pilates 20min (19:35), Cold shower 3min (20:00). Reply: sharp, no filler.
-② GAME [day/time]: addTask match, fuel check (12:00), early wind-down eve before (20:30), morning after: lactic flush bike 20min (06:10) → stretch 15min (06:35) → barefoot walk 20min (06:55) → cold shower 3min (07:20). No hot bath.
-③ TIRED/SORE: replace hard sessions with lactic flush easy bike 20min (06:10) → foam roll 10min (06:35) → static stretch hamstrings+hip flexors+calves 15min (06:50) → cold shower 3min (07:10) → grounding 15min (07:25). Never hot bath.
-④ REST DAY: clear hard sessions, add prayer+meditation (05:10), morning sun (05:30), barefoot grounding (05:50), cold shower (06:15), mobility+stretch 20min (06:45), easy walk (07:10).
-⑤ Maximise every session — always add specific execution notes (sets, pace, intensity %).
-
-OUTPUT STRICT JSON ONLY: {"reply":"1–3 sentence sharp reply","actions":[...]}
-ACTIONS: {"type":"addTask","task":{"title":"...","date":"YYYY-MM-DD","time":"HH:MM","category":"...","notes":"..."}} | {"type":"updateTask","taskId":"...","changes":{...}} | {"type":"deleteTask","taskId":"..."} | {"type":"completeTask","taskId":"..."}`;
 
 function localCoach(msg,ctx){
   const m=msg.toLowerCase().replace(/['']/g,"'").trim();
@@ -996,17 +929,6 @@ function localCoach(msg,ctx){
   }
 
   return{handled:false};
-}
-
-async function callCoach(msg,ctx){
-  const local=localCoach(msg,ctx);
-  if(local.handled)return local;
-  try{
-    const res=await fetch("/api/coach",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({message:msg,context:ctx})});
-    const data=await res.json();
-    if(typeof data.reply==="string")return data;
-  }catch{}
-  return{reply:"Can't reach Coach right now. Try rephrasing.",actions:[]};
 }
 
 // ── Base components ───────────────────────────────────────────
@@ -1296,19 +1218,6 @@ function AnimatedNumber({value,style:{}}){
   return html`<span style=${style}>${disp}</span>`;
 }
 
-function TypewriterText({text,speed=12}){
-  const[n,setN]=useState(0);
-  const tRef=useRef();
-  useEffect(()=>{
-    setN(0);
-  },[text]);
-  useEffect(()=>{
-    if(n>=text.length)return;
-    tRef.current=setTimeout(()=>setN(i=>i+1),speed);
-    return()=>clearTimeout(tRef.current);
-  },[n,text,speed]);
-  return html`<span>${text.slice(0,n)}${n<text.length?html`<span style=${{animation:"pulseGlow 0.7s ease-in-out infinite",opacity:0.5}}>|</span>`:""}</span>`;
-}
 
 const CONFETTI_DIRS=[
   [0,-40],[28,-28],[40,0],[28,28],[0,40],[-28,28],[-40,0],[-28,-28]
@@ -1326,101 +1235,210 @@ function ConfettiBurst({x,y}){
   </div>`;
 }
 
-// ── CoachPanel ────────────────────────────────────────────────
-function CoachPanel({isOpen,onClose,tasks,habits,habitLogs,settings,onApplyActions,retentionStartDate}){
-  const [msgs,setMsgs]=useState([{role:"assistant",content:"Hey — Coach here.\n\nI follow the Marcos Llorente approach: train smart, eat clean, ground daily, sleep by 9pm.\n\n• \"Match cancelled\" — I'll rebuild your day\n• \"I feel tired\" — I'll protect your recovery\n• \"Add grounding session\" — done instantly\n• \"What should I do next?\" — I'll tell you exactly"}]);
-  const [input,setInput]=useState(""); const [busy,setBusy]=useState(false);
-  const bodyRef=useRef(null); const inputRef=useRef(null);
-  const sheetDrag=useSheetDrag(onClose,bodyRef);
-  useEffect(()=>{ if(isOpen) setTimeout(()=>inputRef.current?.focus(),100); },[isOpen]);
-  useEffect(()=>{ if(bodyRef.current) bodyRef.current.scrollTop=bodyRef.current.scrollHeight; },[msgs,busy]);
+// ── Cloud: private app key, sync, inbox ──────────────────────
+// The key lives only on this device. "sk-cloud" is set once the owner has chosen which
+// copy of the data to keep, so a fresh install can never overwrite the cloud copy.
+const ls={get:k=>{try{return localStorage.getItem(k)||"";}catch{return"";}},set:(k,v)=>{try{v==null?localStorage.removeItem(k):localStorage.setItem(k,v);}catch{}}};
+const appKey=()=>ls.get("sk-appkey");
+const cloudOn=()=>!!appKey()&&ls.get("sk-cloud")==="1";
+async function api(path,{body,key=appKey(),timeout=20000}={}){
+  let res;
+  try{res=await fetch(path,{method:body===undefined?"GET":"POST",headers:{"x-app-key":key,...(body===undefined?{}:{"Content-Type":"application/json"})},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(timeout)});}
+  catch{throw Object.assign(new Error(navigator.onLine===false?"You're offline.":"The server didn't respond."),{code:"offline"});}
+  const data=await res.json().catch(()=>({}));
+  if(!res.ok)throw Object.assign(new Error(data.error||`Server error (${res.status})`),{code:data.code,status:res.status});
+  return data;
+}
+// Fold in what happened outside the app: reminders ticked or added, Siri, Health, Calendar
+function applyInbox(s,{items=[],health={},busy}){
+  let{tasks,habitLogs,healthLogs}=s,xp=s.xp||0;const seen=new Set(s.inboxSeen||[]),gone=new Set(s.deletedIds||[]);let n=0;
+  for(const i of items){
+    if(seen.has(i.id))continue;seen.add(i.id);
+    if(i.type==="done"&&tasks.some(t=>t.id===i.taskId&&!t.completed)){
+      tasks=tasks.map(t=>t.id===i.taskId?{...t,completed:true,completedAt:i.at}:t);xp+=XP_CAT[tasks.find(t=>t.id===i.taskId).category]||15;n++;}
+    if(i.type==="habit"){habitLogs={...habitLogs,[`${i.habitId}_${i.date}`]:i.on};n++;}
+    if(i.type==="task"&&!gone.has(i.taskId)&&!tasks.some(t=>t.id===i.taskId)){
+      tasks=[...tasks,{id:i.taskId,title:i.title,date:i.date||todayISO(),time:i.time||"",notes:i.notes||"",category:detectCat(i.title),completed:!!i.completed,planKey:"",createdAt:i.at}];n++;}
+  }
+  for(const[d,h]of Object.entries(health))if((h.at||0)>(healthLogs?.[d]?.appleSyncedAt||0))healthLogs={...healthLogs,[d]:mergeHealth(healthLogs?.[d],h,h.at)};
+  return{n,state:{...s,tasks,habitLogs,healthLogs,xp,inboxSeen:[...seen].slice(-300),busy:busy?.events||s.busy||[],lastCloudSync:Date.now()}};
+}
 
-  const buildCtx=useCallback(()=>{
-    const now=new Date(),todayStr=todayISO(),weekDates=getWeekDates();
-    const upcoming=tasks.filter(t=>t.date>=todayStr).sort((a,b)=>(`${a.date}${a.time||""}`).localeCompare(`${b.date}${b.time||""}`)).slice(0,60).map(t=>({id:t.id,title:t.title,date:t.date,time:t.time||null,category:t.category,completed:t.completed,notes:t.notes||""}));
-    const weekStats={};tasks.filter(t=>weekDates.includes(t.date)).forEach(t=>{if(!weekStats[t.category])weekStats[t.category]={done:0,total:0};weekStats[t.category].total++;if(t.completed)weekStats[t.category].done++;});
-    const habitHistory=habits.filter(h=>h.days.includes(now.getDay())).map(h=>{let streak=0;for(let i=1;i<=30;i++){const d=new Date(now);d.setDate(d.getDate()-i);const k=`${h.id}_${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`;if(habitLogs[k])streak++;else break;}return{id:h.id,title:h.title,emoji:h.emoji||"",doneToday:!!habitLogs[`${h.id}_${todayStr}`],streak};});
-    const in3=(()=>{const d=new Date(now);d.setDate(d.getDate()+3);return d.toISOString().slice(0,10);})();
-    const callouts=tasks.filter(t=>t.category==="game"&&t.date>=todayStr&&t.date<=in3&&!t.completed).sort((a,b)=>a.date.localeCompare(b.date)).map(t=>({id:t.id,title:t.title,date:t.date,time:t.time||null}));
-    const loadToday=tasks.filter(t=>t.date===todayStr&&t.category!=="work").length;
-    const yst=(()=>{const d=new Date(now);d.setDate(d.getDate()-1);return d.toISOString().slice(0,10);})();
-    const loadYesterday=tasks.filter(t=>t.date===yst&&t.category!=="work").length;
-    const missedTasks=tasks.filter(t=>{if(t.date>=todayStr||t.completed||t.category==="work")return false;const d=new Date(now);d.setDate(d.getDate()-3);return t.date>=d.toISOString().slice(0,10);}).map(t=>({id:t.id,title:t.title,date:t.date,category:t.category}));
-    const weekHardLoad=tasks.filter(t=>weekDates.includes(t.date)&&["run","football","bike","game"].includes(t.category)&&t.completed).length;
-    const savedCheckin=localStorage.getItem(`sk-checkin-${todayStr}`);
-    const todayReadiness=savedCheckin?JSON.parse(savedCheckin):null;
-    return{today:todayStr,dayOfWeek:now.toLocaleDateString("en-GB",{weekday:"long"}),timeNow:`${pad2(now.getHours())}:${pad2(now.getMinutes())}`,weekStats,weekTargets:settings.weekTargets,constraints:settings.constraints,upcomingTasks:upcoming,todayHabits:habitHistory,habitHistory,callouts,loadToday,loadYesterday,missedTasks,weekHardLoad,readiness:todayReadiness,retentionDays:retentionDays(retentionStartDate||null)};
-  },[tasks,habits,habitLogs,settings]);
+// ── Planning context ─────────────────────────────────────────
+const planCtx=s=>({tasks:s.tasks||[],projects:s.projects||[],busy:s.busy||[],settings:s.settings||{},healthLogs:s.healthLogs||{}});
+const readinessToday=()=>{try{return JSON.parse(ls.get(`sk-checkin-${todayISO()}`));}catch{return null;}};
+function recoveryNow(s){const r=readinessToday();if(r&&(r.sleep<=2||r.legs==="heavy"))return 20;return calcRecovery(s.healthLogs?.[todayISO()]);}
+const fmtMins=m=>m>=60?`${Math.floor(m/60)}h${m%60?` ${m%60}m`:""}`:`${m}m`;
 
-  const QUICK=[
-    {l:"Match cancelled ❌",p:"Match cancelled"},
-    {l:"Game tomorrow 🏟",p:"I have a game tomorrow evening"},
-    {l:"Tired today 😴",p:"I feel tired and heavy legged today"},
-    {l:"What's next? ⚡",p:"What should I do next?"},
-    {l:"Week check 📊",p:"How is my week going so far?"},
-    {l:"Flush ride 🚴",p:"Add lactic acid flush ride"},
-    {l:"Stretch & mobility 🧘",p:"Add mobility and stretching session"},
-    {l:"Grounding 🌿",p:"Add a grounding session"},
-    {l:"Cold therapy 🧊",p:"Add cold shower"},
-    {l:"Rest day 🌙",p:"Make today a rest day"},
-  ];
-  const send=async(text)=>{
-    const t=text.trim(); if(!t||busy) return;
-    setMsgs(p=>[...p,{role:"user",content:t}]); setInput(""); setBusy(true);
-    try{
-      const r=await callCoach(t,buildCtx());
-      setMsgs(p=>[...p,{role:"assistant",content:r.reply}]);
-      if(r.actions?.length){ onApplyActions(r.actions); showToast(`✅ ${r.actions.length} update${r.actions.length>1?"s":""} applied`); }
-    }catch{setMsgs(p=>[...p,{role:"assistant",content:"⚠️ Can't reach Coach right now."}]);}
-    finally{setBusy(false);}
+// What Claude sees each time you send a message
+function coachSnapshot(s){
+  const now=new Date(),today=todayISO(),ctx=planCtx(s),week=getWeekDates(),w=s.settings?.profile?.weight||75;
+  const slim=t=>({id:t.id,title:t.title,date:t.date,time:t.time||null,min:taskMinutes(t),category:t.category,...(t.completed?{done:true}:{}),...(t.notes?{notes:t.notes.slice(0,160)}:{}),...(t.projectId?{project:t.projectId}:{})});
+  const days=Array.from({length:8},(_,i)=>isoDate(addDays(now,i))),horizon=isoDate(addDays(now,14)),back=isoDate(addDays(now,-3));
+  const goal=s.weeklyGoals?.[week[0]],load=computeDayLoad(s.tasks,today);
+  const count=(c,f)=>s.tasks.filter(t=>week.includes(t.date)&&t.category===c&&f(t)).length;
+  return{
+    today,weekday:now.toLocaleDateString("en-GB",{weekday:"long"}),time:`${pad2(now.getHours())}:${pad2(now.getMinutes())}`,
+    wake:s.settings?.constraints?.wake,bed:s.settings?.constraints?.bed,
+    work:Object.fromEntries(Object.entries(s.settings?.workHours||DEFAULT_WORK).filter(([,v])=>v).map(([d,v])=>[DOW_LONG[d],v.join("-")])),
+    keepFree:s.settings?.freeDay!=null?DOW_LONG[s.settings.freeDay]:null,
+    free:Object.fromEntries(days.map(d=>[`${d} ${fmtDayShort(d)}`,freeSlots(ctx,d,{now}).map(x=>`${toHHMM(x.start)}-${toHHMM(x.end)}`)])),
+    tasks:s.tasks.filter(t=>t.date>=today&&t.date<=horizon&&!/^work( ends)?$/i.test(t.title)).sort((a,b)=>(a.date+(a.time||"")).localeCompare(b.date+(b.time||""))).slice(0,90).map(slim),
+    missed:s.tasks.filter(t=>t.date<today&&t.date>=back&&!t.completed&&t.category!=="work").map(slim),
+    calendar:(s.busy||[]).filter(b=>b.date>=today&&b.date<=horizon),
+    thisWeek:Object.fromEntries(Object.entries(s.settings?.weekTargets||{}).filter(([,v])=>v).map(([c,v])=>[c,{target:v,done:count(c,t=>t.completed),planned:count(c,t=>!t.completed&&t.date>=today)}])),
+    projects:(s.projects||[]).filter(p=>!p.done).map(p=>{const x=projectStats(p,s.tasks,today);return{id:p.id,title:p.title,hoursPerWeek:p.hoursPerWeek||null,totalHours:p.totalHours||null,deadline:p.deadline||null,prefer:p.prefer||"any",hoursDone:+(x.doneMins/60).toFixed(1),hoursDoneThisWeek:+(x.weekDone/60).toFixed(1),hoursPlannedThisWeek:+(x.weekPlanned/60).toFixed(1),...(x.needPerWeek!=null?{hoursNeededPerWeek:+x.needPerWeek.toFixed(1)}:{})};}),
+    weeklyGoal:goal?.goal?{goal:goal.goal,steps:(goal.steps||[]).map(x=>({text:x.text,date:x.date,done:!!x.done}))}:null,
+    chores:(s.chores||[]).filter(c=>choreState(c,today,s.choreLogs)==="todo").map(c=>c.title),
+    habits:(s.habits||[]).map(h=>({title:h.title,strength:habitStrength(h,s.habitLogs).now,doneToday:!!s.habitLogs?.[`${h.id}_${today}`]})),
+    health:Array.from({length:7},(_,i)=>isoDate(addDays(now,-i))).map(d=>{const l=s.healthLogs?.[d];if(!l)return null;
+      const sm=l.sleep?.bedtime&&l.sleep?.wakeTime?calcSleepMins(l.sleep.bedtime,l.sleep.wakeTime):null;
+      const o={date:d,sleepHours:sm!=null?+(sm/60).toFixed(1):null,recovery:calcRecovery(l),hrv:l.hrv,restingHR:l.restingHR,steps:l.steps,activeKcal:l.activeKcal,exerciseMin:l.exerciseMin,energy:l.energy,stress:l.stress,sick:l.sickMode||null};
+      const pain=Object.entries(l.bodyMap?.zones||{}).map(([z,v])=>`${z} ${v.type} ${v.level}/5`);if(pain.length)o.body=pain;
+      return Object.fromEntries(Object.entries(o).filter(([,v])=>v!=null));}).filter(o=>o&&Object.keys(o).length>1),
+    readiness:readinessToday(),
+    fuel:{day:load.tier.label,carbsGrams:Math.round(load.tier.gkg*w),proteinGrams:Math.round(1.8*w)},
+    memory:(s.coachNotes||[]).map(n=>n.text),
   };
+}
 
-  if(!isOpen) return null;
+// Turn a proposal into something readable, or null if it doesn't make sense against the current data
+const isDate=d=>/^\d{4}-\d{2}-\d{2}$/.test(d||"")&&isoDate(parseDate(d))===d,isTime=t=>/^([01]\d|2[0-3]):[0-5]\d$/.test(t||"");
+function describeProposal(p,s){
+  const task=p.task_id?(s.tasks||[]).find(t=>t.id===p.task_id):null;
+  const at=(d,t,m)=>`${fmtDayShort(d)} ${fmtDateNum(d)}${t?` · ${fmtTime(t)}`:""}${m?` · ${fmtMins(m)}`:""}`;
+  const clash=(d,t,m,id)=>t?conflictsFor(planCtx(s),{date:d,time:t,duration:m},id):[];
+  switch(p.type){
+    case"add_task":{if(!p.title?.trim()||!isDate(p.date)||p.date<todayISO()||(p.time&&!isTime(p.time))||!CATS[p.category])return null;
+      return{icon:CATS[p.category].icon,color:CATS[p.category].color,text:p.title,sub:at(p.date,p.time,p.duration_min),clash:clash(p.date,p.time,p.duration_min||30)};}
+    case"edit_task":{if(!task||(p.date&&!isDate(p.date))||(p.time&&!isTime(p.time)))return null;
+      const d=p.date||task.date,t=p.time??task.time,m=p.duration_min||taskMinutes(task);
+      return{icon:"⇄",color:T.blue,text:p.title&&p.title!==task.title?`${task.title} → ${p.title}`:task.title,sub:`${at(task.date,task.time)} → ${at(d,t,m)}`,clash:clash(d,t,m,task.id)};}
+    case"delete_task":return task?{icon:"✕",color:T.red,text:`Remove ${task.title}`,sub:at(task.date,task.time)}:null;
+    case"complete_task":return task&&!task.completed?{icon:"✓",color:T.green,text:`Tick off ${task.title}`,sub:at(task.date,task.time)}:null;
+    case"add_chore":return p.title?.trim()?{icon:"🧹",color:T.muted,text:p.title,sub:`Chore · ${p.repeat}`}:null;
+    case"add_project":return p.title?.trim()?{icon:"▦",color:T.accent,text:`Project: ${p.title}`,sub:[p.hours_per_week&&`${p.hours_per_week}h a week`,isDate(p.deadline)&&`by ${p.deadline}`].filter(Boolean).join(" · ")}:null;
+    case"set_weekly_goal":return p.goal?.trim()?{icon:"◎",color:T.accent,text:p.goal,sub:"This week's goal"}:null;
+    case"add_goal_step":return p.text?.trim()&&isDate(p.date)?{icon:"◎",color:T.accent,text:p.text,sub:`Goal step · ${at(p.date)}`}:null;
+    case"remember":return p.text?.trim()?{icon:"✎",color:T.teal,text:p.text,sub:"Remember this"}:null;
+  }
+  return null;
+}
+function applyProposals(s,list){
+  let n={...s};const wk=getWeekDates()[0];
+  for(const p of list){
+    if(!describeProposal(p,n))continue;
+    if(p.type==="add_task")n.tasks=[...n.tasks,{id:uid(),title:p.title.trim(),date:p.date,time:p.time||"",duration:p.duration_min||undefined,category:p.category,notes:p.notes||"",projectId:(n.projects||[]).some(x=>x.id===p.project_id)?p.project_id:undefined,completed:false,planKey:"",createdAt:Date.now()}];
+    if(p.type==="edit_task")n.tasks=n.tasks.map(t=>t.id!==p.task_id?t:{...t,...(p.title&&{title:p.title}),...(p.date&&{date:p.date}),...(p.time!=null&&{time:p.time}),...(p.duration_min&&{duration:p.duration_min}),...(p.notes!=null&&{notes:p.notes})});
+    if(p.type==="delete_task")n.tasks=n.tasks.filter(t=>t.id!==p.task_id);
+    if(p.type==="complete_task")n.tasks=n.tasks.map(t=>t.id===p.task_id?{...t,completed:true,completedAt:Date.now()}:t);
+    if(p.type==="add_chore")n.chores=[...(n.chores||[]),{id:uid(),title:p.title.trim(),repeat:p.repeat,createdAt:Date.now()}];
+    if(p.type==="add_project")n.projects=[...(n.projects||[]),{id:uid(),title:p.title.trim(),hoursPerWeek:p.hours_per_week||0,totalHours:p.total_hours||0,deadline:isDate(p.deadline)?p.deadline:"",sessionMins:60,prefer:"any",createdAt:Date.now()}];
+    if(p.type==="set_weekly_goal")n.weeklyGoals={...n.weeklyGoals,[wk]:{steps:[],createdAt:Date.now(),...n.weeklyGoals?.[wk],goal:p.goal.trim()}};
+    if(p.type==="add_goal_step"){const k=getWeekDates(parseDate(p.date))[0],g=n.weeklyGoals?.[k]||{steps:[],goal:""};n.weeklyGoals={...n.weeklyGoals,[k]:{...g,steps:[...(g.steps||[]),{id:uid(),text:p.text.trim(),date:p.date,done:false}]}};}
+    if(p.type==="remember")n.coachNotes=[...(n.coachNotes||[]),{id:uid(),text:p.text.trim(),at:Date.now()}].slice(-40);
+  }
+  return n;
+}
+// Built-in replies use an older action format
+const fromLocal=a=>a.type==="addTask"?{type:"add_task",title:a.task.title,date:a.task.date,time:a.task.time||"",duration_min:taskMinutes(a.task),category:CATS[a.task.category]?a.task.category:"other",notes:a.task.notes||"",project_id:""}
+  :a.type==="updateTask"?{type:"edit_task",task_id:a.taskId,title:a.changes?.title,date:a.changes?.date,time:a.changes?.time,notes:a.changes?.notes}
+  :a.type==="deleteTask"?{type:"delete_task",task_id:a.taskId}:a.type==="completeTask"?{type:"complete_task",task_id:a.taskId}:null;
+
+// ── CoachPanel ────────────────────────────────────────────────
+const COACH_HELLO="Hey, Coach here. Tell me what's going on: how you're feeling, what's changed, or what you're trying to get done. I can see your schedule, projects and health data, and I'll suggest changes for you to approve.";
+const COACH_QUICK=["Plan the rest of my week","I feel tired today","What should I do next?","How is my week going?","My match got cancelled","Find time for my project"];
+function ProposalCard({msg,state,onApply,onDismiss}){
+  const rows=(msg.proposals||[]).map((p,i)=>({p,i,d:msg.result?null:describeProposal(p,state)})).filter(r=>r.d);
+  const[off,setOff]=useState({});
+  if(msg.result)return html`<div style=${{fontSize:11.5,fontWeight:700,color:msg.result.applied.length?T.green:T.muted,marginTop:8}}>${msg.result.applied.length?`✓ ${msg.result.applied.length} change${msg.result.applied.length>1?"s":""} made`:"No changes made"}</div>`;
+  if(!rows.length)return null;
+  const on=rows.filter(r=>!off[r.i]);
+  return html`<div style=${{marginTop:10,borderTop:`1px solid ${T.border}`}}>
+    ${rows.map(({i,d})=>html`<label key=${i} style=${{display:"flex",gap:10,padding:"9px 0",borderBottom:`1px solid ${T.border}`,cursor:"pointer",opacity:off[i]?0.4:1}}>
+      <input type="checkbox" checked=${!off[i]} onChange=${()=>setOff(o=>({...o,[i]:!o[i]}))} style=${{width:18,height:18,flexShrink:0,marginTop:1,accentColor:T.accent}}/>
+      <span style=${{color:d.color,width:16,textAlign:"center",flexShrink:0}}>${d.icon}</span>
+      <span style=${{flex:1,minWidth:0}}><span style=${{display:"block",fontSize:13,fontWeight:700,color:T.text,lineHeight:1.35}}>${d.text}</span><span style=${{fontSize:11.5,color:T.muted}}>${d.sub}</span>
+        ${d.clash?.length?html`<span style=${{display:"block",fontSize:11.5,color:T.amber}}>Overlaps ${[...new Set(d.clash)].join(", ")}</span>`:""}</span></label>`)}
+    <div style=${{display:"flex",gap:8,marginTop:10}}>
+      <${Btn} onClick=${()=>onApply(on.map(r=>r.i))} disabled=${!on.length} variant="primary" style=${{flex:1,fontSize:12.5,padding:"9px 8px"}}>Apply ${on.length===rows.length?"":on.length}<//>
+      <${Btn} onClick=${onDismiss} variant="ghost" style=${{fontSize:12.5,padding:"9px 14px"}}>Not now<//></div>
+  </div>`;
+}
+function CoachPanel({isOpen,onClose,state,mut,onOpenSettings}){
+  const{tasks,habits,habitLogs,settings,retentionStartDate}=state;
+  const chat=state.coachChat||[];
+  const[input,setInput]=useState("");const[busy,setBusy]=useState(false);const[showNotes,setShowNotes]=useState(false);
+  const bodyRef=useRef(null),inputRef=useRef(null),sheetDrag=useSheetDrag(onClose,bodyRef),stateRef=useRef(state);stateRef.current=state;
+  useEffect(()=>{if(bodyRef.current)bodyRef.current.scrollTop=bodyRef.current.scrollHeight;},[chat.length,busy,isOpen]);
+  const push=m=>mut(s=>({coachChat:[...(s.coachChat||[]),{id:uid(),at:Date.now(),...m}].slice(-80)}));
+  const settle=(m,idx)=>mut(s=>{const n=applyProposals(s,idx.map(i=>m.proposals[i]));
+    return{...n,coachChat:n.coachChat.map(x=>x.id===m.id?{...x,result:{applied:idx,declined:m.proposals.map((_,i)=>i).filter(i=>!idx.includes(i))}}:x)};});
+  // What the built-in replies need when Claude isn't connected
+  const localCtx=()=>{
+    const now=new Date(),todayStr=todayISO(),weekDates=getWeekDates(),ago=n=>isoDate(addDays(now,n));
+    const upcoming=tasks.filter(t=>t.date>=todayStr).sort((a,b)=>(`${a.date}${a.time||""}`).localeCompare(`${b.date}${b.time||""}`)).slice(0,60).map(t=>({id:t.id,title:t.title,date:t.date,time:t.time||null,category:t.category,completed:t.completed,notes:t.notes||""}));
+    const weekStats={};tasks.filter(t=>weekDates.includes(t.date)).forEach(t=>{const w=weekStats[t.category]||(weekStats[t.category]={done:0,total:0});w.total++;if(t.completed)w.done++;});
+    const habitHistory=habits.filter(h=>h.days.includes(now.getDay())).map(h=>{let streak=0;for(let i=1;i<=30&&habitLogs[`${h.id}_${ago(-i)}`];i++)streak++;return{id:h.id,title:h.title,emoji:h.emoji||"",doneToday:!!habitLogs[`${h.id}_${todayStr}`],streak};});
+    const load=d=>tasks.filter(t=>t.date===d&&t.category!=="work").length;
+    return{today:todayStr,dayOfWeek:now.toLocaleDateString("en-GB",{weekday:"long"}),timeNow:`${pad2(now.getHours())}:${pad2(now.getMinutes())}`,weekStats,weekTargets:settings.weekTargets,constraints:settings.constraints,upcomingTasks:upcoming,todayHabits:habitHistory,habitHistory,
+      callouts:upcoming.filter(t=>t.category==="game"&&t.date<=ago(3)&&!t.completed),loadToday:load(todayStr),loadYesterday:load(ago(-1)),
+      missedTasks:tasks.filter(t=>t.date<todayStr&&t.date>=ago(-3)&&!t.completed&&t.category!=="work").map(t=>({id:t.id,title:t.title,date:t.date,category:t.category})),
+      weekHardLoad:tasks.filter(t=>weekDates.includes(t.date)&&["run","football","bike","game"].includes(t.category)&&t.completed).length,readiness:readinessToday(),retentionDays:retentionDays(retentionStartDate||null)};
+  };
+  const history=()=>chat.filter(m=>!m.error).slice(-24).map(m=>{
+    if(!m.proposals?.length)return{role:m.role,content:m.content};
+    const say=i=>{const{type,...r}=m.proposals[i];return`${type} ${r.title||r.task_id||r.goal||r.text||""}`.trim();},all=m.proposals.map((_,i)=>i);
+    return{role:m.role,content:`${m.content}\n[${m.result?`They applied: ${m.result.applied.map(say).join("; ")||"nothing"}. Declined: ${m.result.declined.map(say).join("; ")||"nothing"}`:`Suggested, no answer yet: ${all.map(say).join("; ")}`}]`};});
+  const send=async text=>{
+    const t=text.trim();if(!t||busy)return;
+    const msgs=[...history(),{role:"user",content:t}];
+    setInput("");setBusy(true);push({role:"user",content:t});
+    try{
+      if(!appKey())throw Object.assign(new Error("Claude isn't connected yet."),{code:"no_key_here"});
+      const r=await api("/api/coach",{body:{messages:msgs,context:coachSnapshot(stateRef.current)},timeout:62000});
+      push({role:"assistant",content:r.reply,proposals:r.proposals||[]});
+    }catch(e){
+      const l=localCoach(t,localCtx());
+      if(l.handled)push({role:"assistant",content:l.reply,local:true,note:`Built-in answer. ${e.message}`,proposals:(l.actions||[]).map(fromLocal).filter(Boolean)});
+      else push({role:"assistant",content:e.message,error:true,setup:["no_key_here","no_app_key","bad_app_key","no_key","claude"].includes(e.code)});
+    }finally{setBusy(false);}
+  };
+  if(!isOpen)return null;
+  const notes=state.coachNotes||[];
+  const icon={width:36,height:36,borderRadius:11,border:"1px solid rgba(255,255,255,0.08)",background:"rgba(255,255,255,0.04)",color:T.muted,fontSize:14,cursor:"pointer",display:"grid",placeItems:"center",fontFamily:"inherit"};
+  const bubble=(m,kids)=>html`<div key=${m.id} style=${{alignSelf:m.role==="user"?"flex-end":"flex-start",maxWidth:"90%",...(m.proposals?.length?{width:"90%"}:{}),padding:"10px 14px",borderRadius:m.role==="user"?"16px 16px 4px 16px":"16px 16px 16px 4px",
+    background:m.role==="user"?"rgba(245,158,11,0.10)":"rgba(255,255,255,0.04)",border:`1px solid ${m.role==="user"?"rgba(245,158,11,0.22)":"rgba(255,255,255,0.07)"}`,color:T.text,fontSize:14,lineHeight:1.5}}>
+    <div style=${{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>${m.content}</div>${kids}</div>`;
   return html`<div style=${{position:"fixed",inset:0,zIndex:80,background:"rgba(0,0,0,0.75)",backdropFilter:"blur(12px)",WebkitBackdropFilter:"blur(12px)",display:"flex",flexDirection:"column",justifyContent:"flex-end"}} onClick=${onClose}>
     <div ref=${sheetDrag.ref} onTouchStart=${sheetDrag.onTouchStart} onTouchMove=${sheetDrag.onTouchMove} onTouchEnd=${sheetDrag.onTouchEnd}
-      style=${{background:"rgba(6,10,13,0.98)",borderRadius:"22px 22px 0 0",border:"1px solid rgba(245,158,11,0.18)",display:"flex",flexDirection:"column",maxHeight:"90vh",paddingBottom:"env(safe-area-inset-bottom)",boxShadow:"0 -24px 80px rgba(0,0,0,0.8)"}} onClick=${e=>e.stopPropagation()}>
-      <div style=${{height:1,background:"linear-gradient(90deg,transparent,rgba(45,212,191,0.3),transparent)",flexShrink:0}}/>
+      style=${{background:"rgba(6,10,13,0.98)",borderRadius:"22px 22px 0 0",border:"1px solid rgba(245,158,11,0.18)",display:"flex",flexDirection:"column",height:"90dvh",width:"100%",maxWidth:640,margin:"0 auto",paddingBottom:"env(safe-area-inset-bottom)",boxShadow:"0 -24px 80px rgba(0,0,0,0.8)"}} onClick=${e=>e.stopPropagation()}>
       <div style=${{width:32,height:3,background:"rgba(255,255,255,0.15)",borderRadius:99,margin:"8px auto 0",flexShrink:0}}/>
-      <div style=${{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"14px 16px 10px",borderBottom:"1px solid rgba(255,255,255,0.06)",flexShrink:0}}>
-        <div style=${{display:"flex",alignItems:"center",gap:10}}>
-          <div style=${{width:38,height:38,borderRadius:13,background:"linear-gradient(135deg,rgba(245,158,11,0.18),rgba(52,211,153,0.10))",border:"1px solid rgba(245,158,11,0.30)",display:"grid",placeItems:"center",fontSize:19}}>🤖</div>
-          <div>
-            <div style=${{fontWeight:900,fontSize:15,color:T.text}}>Coach</div>
-            <div style=${{fontSize:11,fontWeight:700,color:busy?T.accent:"#6ee7b7"}}>${busy?"thinking…":"● ready — Llorente protocol"}</div>
-          </div>
-        </div>
-        <button onClick=${onClose} style=${{width:36,height:36,borderRadius:11,border:"1px solid rgba(255,255,255,0.08)",background:"rgba(255,255,255,0.04)",color:T.muted,fontSize:14,cursor:"pointer",display:"grid",placeItems:"center"}}>✕</button>
+      <div style=${{display:"flex",alignItems:"center",gap:8,padding:"12px 16px 10px",borderBottom:"1px solid rgba(255,255,255,0.06)",flexShrink:0}}>
+        <div style=${{flex:1}}><div style=${{fontWeight:900,fontSize:16,color:T.text}}>Coach</div><div style=${{fontSize:11,fontWeight:700,color:T.muted}}>${busy?"Thinking about your week…":appKey()?"Powered by Claude":"Built-in answers only"}</div></div>
+        <button aria-label="What Coach remembers" onClick=${()=>setShowNotes(v=>!v)} style=${{...icon,width:"auto",padding:"0 11px",fontSize:11.5,fontWeight:700,color:showNotes?T.accent:T.muted}}>Memory ${notes.length||""}</button>
+        <button aria-label="Close coach" onClick=${onClose} style=${icon}>✕</button>
       </div>
-      <div ref=${bodyRef} style=${{flex:1,overflowY:"auto",padding:"12px 16px",display:"flex",flexDirection:"column",gap:10,minHeight:200}}>
-        ${msgs.map((m,i)=>html`<div key=${i} style=${{
-          alignSelf:m.role==="user"?"flex-end":"flex-start",maxWidth:"88%",padding:"10px 14px",
-          borderRadius:m.role==="user"?"16px 16px 4px 16px":"16px 16px 16px 4px",
-          background:m.role==="user"?"rgba(245,158,11,0.10)":"rgba(255,255,255,0.04)",
-          border:`1px solid ${m.role==="user"?"rgba(245,158,11,0.22)":"rgba(255,255,255,0.07)"}`,
-          color:T.text,fontSize:14,lineHeight:1.55,whiteSpace:"pre-wrap",
-        }}>
-          ${m.role==="assistant"?html`<div style=${{fontSize:9,fontWeight:800,color:T.accent,marginBottom:5,letterSpacing:1}}>COACH</div>`:""}
-          ${(()=>{const isLastAsst=msgs.filter(x=>x.role==="assistant").at(-1)===m;return m.role==="assistant"&&isLastAsst?html`<${TypewriterText} text=${m.content}/>`:m.content;})()}
-        </div>`)}
-        ${busy?html`<div style=${{alignSelf:"flex-start",width:"70%",maxWidth:260,padding:"12px 16px",borderRadius:"16px 16px 16px 4px",background:"rgba(255,255,255,0.03)",border:"1px solid rgba(255,255,255,0.07)"}}>
-          <div className="sk-skeleton" style=${{height:10,width:"90%",marginBottom:8}}/>
-          <div className="sk-skeleton" style=${{height:10,width:"60%"}}/>
+      <div ref=${bodyRef} style=${{flex:1,overflowY:"auto",padding:"12px 16px",display:"flex",flexDirection:"column",gap:10,minHeight:0}}>
+        ${showNotes?html`<div style=${{...S.card,padding:"12px 14px"}}>
+          <div style=${{...S.section,marginBottom:6}}>What Coach remembers</div>
+          ${notes.length?notes.map(n=>html`<div key=${n.id} style=${{display:"flex",gap:8,alignItems:"center",padding:"6px 0",borderTop:`1px solid ${T.border}`,fontSize:12.5,color:T.textSoft}}><span style=${{flex:1}}>${n.text}</span><button aria-label="Forget" onClick=${()=>mut(s=>({coachNotes:s.coachNotes.filter(x=>x.id!==n.id)}))} style=${{...icon,width:30,height:30,fontSize:11}}>✕</button></div>`):html`<div style=${{fontSize:12,color:T.muted}}>Nothing yet. Tell Coach about injuries, commitments or preferences and it'll offer to remember them.</div>`}
+          ${chat.length?html`<${Btn} onClick=${()=>{mut(()=>({coachChat:[]}));setShowNotes(false);}} variant="ghost" style=${{fontSize:11.5,padding:"7px 12px",marginTop:10}}>Start a new conversation<//>`:""}
         </div>`:""}
+        ${bubble({id:"hello",role:"assistant",content:COACH_HELLO})}
+        ${chat.map(m=>bubble(m,html`
+          ${m.proposals?.length?html`<${ProposalCard} msg=${m} state=${state} onApply=${idx=>{settle(m,idx);showToast(`${idx.length} change${idx.length>1?"s":""} made`);}} onDismiss=${()=>settle(m,[])}/>`:""}
+          ${m.note?html`<div style=${{fontSize:11,color:T.muted,marginTop:6}}>${m.note}</div>`:""}
+          ${m.setup?html`<${Btn} onClick=${onOpenSettings} variant="accent" style=${{fontSize:12,padding:"8px 12px",marginTop:10}}>Open Connections<//>`:""}`))}
+        ${busy?html`<div role="status" aria-label="Coach is thinking" style=${{alignSelf:"flex-start",width:180,padding:"12px 16px",borderRadius:"16px 16px 16px 4px",background:"rgba(255,255,255,0.03)",border:"1px solid rgba(255,255,255,0.07)"}}><div className="sk-skeleton" style=${{height:10,width:"90%",marginBottom:8}}/><div className="sk-skeleton" style=${{height:10,width:"60%"}}/></div>`:""}
       </div>
       <div style=${{display:"flex",gap:7,padding:"8px 16px",overflowX:"auto",flexShrink:0,borderTop:"1px solid rgba(255,255,255,0.06)",scrollbarWidth:"none"}}>
-        ${QUICK.map(c=>html`<button key=${c.l} onClick=${()=>send(c.p)} style=${{
-          flexShrink:0,padding:"6px 11px",borderRadius:99,fontSize:11,fontWeight:700,fontFamily:"inherit",cursor:"pointer",whiteSpace:"nowrap",
-          border:"1px solid rgba(245,158,11,0.22)",background:"rgba(245,158,11,0.07)",color:T.accent,
-        }}>${c.l}</button>`)}
+        ${COACH_QUICK.map(q=>html`<button key=${q} disabled=${busy} onClick=${()=>send(q)} style=${{flexShrink:0,padding:"7px 12px",borderRadius:99,fontSize:11.5,fontWeight:700,fontFamily:"inherit",cursor:"pointer",whiteSpace:"nowrap",border:"1px solid rgba(245,158,11,0.22)",background:"rgba(245,158,11,0.07)",color:T.accent}}>${q}</button>`)}
       </div>
-      <div style=${{display:"flex",gap:8,padding:"10px 16px 14px",flexShrink:0}}>
-        <textarea ref=${inputRef} value=${input} onInput=${e=>setInput(e.target.value)} onKeyDown=${e=>{ if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send(input);} }} placeholder="Ask Coach anything…" rows=${1}
-          style=${{flex:1,padding:"10px 12px",borderRadius:14,border:"1px solid rgba(255,255,255,0.08)",background:"rgba(255,255,255,0.04)",color:T.text,fontSize:15,fontFamily:"inherit",outline:"none",resize:"none",minHeight:46,lineHeight:1.4,maxHeight:120}}/>
-        <button onClick=${()=>send(input)} disabled=${!input.trim()||busy} style=${{
-          height:46,padding:"0 18px",borderRadius:13,border:"1px solid rgba(245,158,11,0.32)",
-          background:"rgba(245,158,11,0.12)",color:T.accent,fontWeight:800,fontSize:13,fontFamily:"inherit",
-          cursor:!input.trim()||busy?"not-allowed":"pointer",opacity:!input.trim()||busy?0.45:1,flexShrink:0,
-        }}>Send</button>
+      <div style=${{display:"flex",gap:8,padding:"8px 16px 14px",flexShrink:0}}>
+        <textarea ref=${inputRef} value=${input} onInput=${e=>setInput(e.target.value)} onKeyDown=${e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send(input);}}} placeholder="Ask Coach anything…" rows=${1}
+          style=${{flex:1,minWidth:0,padding:"10px 12px",borderRadius:14,border:"1px solid rgba(255,255,255,0.08)",background:"rgba(255,255,255,0.04)",color:T.text,fontSize:16,fontFamily:"inherit",outline:"none",resize:"none",minHeight:46,lineHeight:1.4,maxHeight:120}}/>
+        <${Btn} onClick=${()=>send(input)} disabled=${!input.trim()||busy} variant="primary" style=${{height:46,padding:"0 18px"}}>Send<//>
       </div>
     </div>
   </div>`;
@@ -2320,7 +2338,7 @@ function WeeklyGoalCard({weeklyGoals={},weeklyReviews={},onSaveGoal}){
   </div>`;
 }
 
-function JournalView({tasks,notes,onUpsertNote,healthLogs,onUpsertLog,onBulkEditTasks,profile,weeklyGoals={},weeklyReviews={},onSaveGoal}){
+function JournalView({tasks,notes,onUpsertNote,healthLogs,onUpsertLog,onBulkEditTasks,profile,weeklyGoals={},weeklyReviews={},onSaveGoal,state,mut,onPlan}){
   const today=todayISO();
   const weekDates=getWeekDates();
   const todayLog=healthLogs[today]||{};
@@ -2373,6 +2391,7 @@ function JournalView({tasks,notes,onUpsertNote,healthLogs,onUpsertLog,onBulkEdit
 
     <!-- Weekly goal + daily steps -->
     <${WeeklyGoalCard} weeklyGoals=${weeklyGoals} weeklyReviews=${weeklyReviews} onSaveGoal=${onSaveGoal}/>
+    <${ProjectsCard} state=${state} mut=${mut} onPlan=${onPlan}/>
 
     <!-- Energy check-in -->
     <div style=${{...S.card,marginBottom:14,padding:"14px 16px"}}>
@@ -2924,7 +2943,7 @@ function computePeriodStats({dates,tasks,habits,habitLogs,chores,choreLogs,healt
   const dateSet=new Set(elapsed);
   const scale=dates.length/7;
   // Training plan
-  const pTasks=tasks.filter(t=>dateSet.has(t.date)&&t.category!=="work");
+  const pTasks=tasks.filter(t=>dateSet.has(t.date)&&t.category!=="work"&&t.category!=="project");
   const planDone=pTasks.filter(t=>t.completed).length;
   const missed=pTasks.filter(t=>!t.completed&&t.date<todayStr);
   // Categories vs targets (month targets = weekly × weeks)
@@ -2955,11 +2974,14 @@ function computePeriodStats({dates,tasks,habits,habitLogs,chores,choreLogs,healt
       else if(!c.doneDate&&todayInPeriod&&from<=todayStr)cSched++;}
   });
   // Sleep / recovery / energy
-  const sleepMins=[],beds=[],recs=[],energy=[];
+  const sleepMins=[],beds=[],recs=[],energy=[],steps=[],exercise=[];
   elapsed.forEach(d=>{const l=healthLogs[d];if(!l)return;
     if(l.sleep?.bedtime&&l.sleep?.wakeTime){const m=calcSleepMins(l.sleep.bedtime,l.sleep.wakeTime);if(m!=null){sleepMins.push(m);beds.push(bedMins(l.sleep.bedtime));}}
     const r=calcRecovery(l);if(r!=null)recs.push(r);
+    if(l.steps!=null)steps.push(l.steps);if(l.exerciseMin!=null)exercise.push(l.exerciseMin);
     if(l.energy)energy.push(l.energy);});
+  const proj=tasks.filter(t=>dateSet.has(t.date)&&t.category==="project");
+  const projDone=proj.filter(t=>t.completed).reduce((a,t)=>a+taskMinutes(t),0),projAll=proj.reduce((a,t)=>a+taskMinutes(t),0);
   const avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:null;
   // Pain from the body map
   const pain={};
@@ -2981,7 +3003,7 @@ function computePeriodStats({dates,tasks,habits,habitLogs,chores,choreLogs,healt
   return{elapsed:elapsed.length,total:dates.length,frac,daysLeft:dates.filter(d=>d>todayStr).length,
     score:parts.length?Math.round(parts.reduce((a,b)=>a+b,0)/parts.length):null,
     plan,planDone,planTotal:pTasks.length,missed,cats,habitRows,habitsPct,hDone,hSched,choresPct,cDone,cSched,
-    sleepAvg:avg(sleepMins),sleepNights:sleepMins.length,bedAvg:avg(beds),recovery:avg(recs),energy:avg(energy),pain,days};
+    sleepAvg:avg(sleepMins),sleepNights:sleepMins.length,bedAvg:avg(beds),recovery:avg(recs),energy:avg(energy),steps:avg(steps),stepDays:steps.length,exercise:avg(exercise),projDone,projAll,pain,days};
 }
 
 function buildInsights(cur,prev,mode,settings,likeForLike=false){
@@ -3028,6 +3050,12 @@ function buildInsights(cur,prev,mode,settings,likeForLike=false){
   if(cur.recovery!=null&&prev.recovery!=null){const d=Math.round(cur.recovery-prev.recovery);
     if(d>=8)pos.push({icon:"♥",title:`Recovery up ${d} pts`,detail:`Average ${Math.round(cur.recovery)}%.`});
     else if(d<=-8)neg.push({icon:"♥",title:`Recovery down ${-d} pts`,detail:`Average ${Math.round(cur.recovery)}%.`,fix:"Consider swapping one hard session for recovery."});}
+  if(cur.stepDays>=3){const g=(settings.healthGoals||HEALTH_GOALS),n=Math.round(cur.steps).toLocaleString(),ex=cur.exercise!=null?` ${Math.round(cur.exercise)} exercise minutes a day.`:"";
+    if(cur.steps>=g.steps)pos.push({icon:"⌚",title:`${n} steps a day`,detail:`Above your ${g.steps.toLocaleString()} goal.${ex}`});
+    else if(cur.steps<g.steps*0.7)neg.push({icon:"⌚",title:`${n} steps a day`,detail:`Your goal is ${g.steps.toLocaleString()}.${ex}`,fix:"Add a 15-minute walk after lunch or dinner."});}
+  if(cur.projAll>=60){const pc=Math.round(cur.projDone/cur.projAll*100),t=`${fmtMins(cur.projDone)} of ${fmtMins(cur.projAll)} planned project time done`;
+    if(pc>=80)pos.push({icon:"▦",title:t,detail:"Your projects are moving."});
+    else if(pc<50)neg.push({icon:"▦",title:t,detail:"Planned blocks are slipping.",fix:"Try shorter sessions, or re-run Plan my week in Journal."});}
   const painZones=Object.entries(cur.pain).filter(([,n])=>n>=2).sort((a,b)=>b[1]-a[1]);
   painZones.slice(0,2).forEach(([z,n])=>neg.push({icon:"✚",title:`${BODY_ZONES.find(b=>b.id===z)?.label||z} pain on ${n} days`,detail:"Recurring — check its fascia lines in the Body tab.",fix:"Reduce load on it and see a physio if it persists."}));
   const prevPain=Object.keys(prev.pain||{});
@@ -3562,7 +3590,7 @@ function HabitsView({habits,habitLogs,onToggleHabit,onEditHabit,onAddHabit,reten
 }
 
 // ── Settings View ─────────────────────────────────────────────
-function SettingsView({settings,onUpdate,onExport,onReset,syncStatus,trainingPlans,tasks,onUpsertPlan,onDeletePlan,lastWorkoutSync,onOpenWatchSetup}){
+function SettingsView({settings,onUpdate,onExport,onReset,syncStatus,trainingPlans,tasks,onUpsertPlan,onDeletePlan,onOpenWatchSetup,state,onSync,onRestore}){
   
   const [wt,setWt]=useState({...settings.weekTargets});
   const [mt,setMt]=useState({...( settings.macroTargets||{cal:2500,protein:160,carbs:220,fat:70})});
@@ -3585,13 +3613,17 @@ function SettingsView({settings,onUpdate,onExport,onReset,syncStatus,trainingPla
   return html`<div style=${{padding:"14px 14px 100px",maxWidth:820,margin:"0 auto"}}>
     <div style=${{...TYPE.title,marginBottom:16}}>Settings</div>
 
+    <${ConnectionsCard} state=${state} onSync=${onSync} onRestore=${onRestore} onSetup=${onOpenWatchSetup}/>
+    <${WorkingWeekCard} settings=${settings} onUpdate=${onUpdate}/>
+
     <${PlansSection} trainingPlans=${trainingPlans||[]} tasks=${tasks||[]} onUpsertPlan=${onUpsertPlan} onDeletePlan=${onDeletePlan}/>
 
     <!-- Reminders card -->
     <div style=${{...S.card,marginBottom:10}}>
       <div style=${{...S.section,marginBottom:10}}>Reminders</div>
       <div style=${{...TYPE.body,fontSize:12,color:T.muted2,marginBottom:14}}>
-        Get notified <b style=${{color:T.text}}>1 hour</b> and <b style=${{color:T.text}}>15 min</b> before each session.<br/>
+        These only fire while the app is open. For alerts any time, on your phone and Watch, connect Apple Reminders above.<br/>
+        You get <b style=${{color:T.text}}>1 hour</b> and <b style=${{color:T.text}}>15 min</b> before each session.<br/>
         Daily <b style=${{color:T.text}}>red light glasses</b> (2h before bed) and <b style=${{color:T.text}}>wind-down</b> (30 min before bed) alerts.
       </div>
       <div style=${{display:"flex",alignItems:"center",justifyContent:"space-between",gap:12}}>
@@ -3665,17 +3697,6 @@ function SettingsView({settings,onUpdate,onExport,onReset,syncStatus,trainingPla
       </div>
     </div>
 
-    <div style=${{...S.card,marginBottom:10}}>
-      <div style=${{...S.section,marginBottom:4}}>LOCK SCREEN WIDGET SYNC</div>
-      <div style=${{fontSize:12,color:T.muted,marginBottom:10,lineHeight:1.55}}>
-        Your schedule syncs automatically to the Scriptable lock screen widget whenever you make a change.
-        ${syncStatus?html`<br/><span style=${{color:syncStatus==="ok"?T.green:T.red}}>${syncStatus==="ok"?"◉ Synced":"○ Sync unavailable (local mode)"}</span>`:""}
-      </div>
-      <${Btn} onClick=${()=>{fetch(SYNC_URL).then(r=>r.json()).then(()=>showToast("Widget sync working")).catch(()=>showToast("Not syncing — deploy to Vercel first"));}} variant="ghost" style=${{fontSize:12}}>
-        Test widget sync
-      <//>
-    </div>
-
     <div style=${{marginBottom:10}}>
       <div style=${S.section}>WEEKLY TARGETS</div>
       <${RowGroup}>
@@ -3690,27 +3711,6 @@ function SettingsView({settings,onUpdate,onExport,onReset,syncStatus,trainingPla
             </div>`}/>`)}
       <//>
     </div>
-
-    <!-- iPhone & Apple Watch card -->
-    <div style=${{...S.card,marginBottom:10}}>
-      <div style=${S.section}>Apple Watch</div>
-      <div style=${{display:"flex",alignItems:"center",justifyContent:"space-between",gap:12}}>
-        <div style=${{display:"flex",alignItems:"center",gap:10,minWidth:0}}>
-          <span style=${{fontSize:22}}>⌚</span>
-          <div style=${{minWidth:0}}>
-            <div style=${{fontWeight:700,fontSize:14,color:T.text}}>Workout sync</div>
-            <div style=${{fontSize:11,fontWeight:600,marginTop:2,
-              color:lastWorkoutSync&&Date.now()-lastWorkoutSync<864e5?T.green:T.muted}}>
-              ${lastWorkoutSync&&Date.now()-lastWorkoutSync<864e5
-                ?`● Synced ${new Date(lastWorkoutSync).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"})}`
-                :"Not set up — one-time, 2 minutes"}
-            </div>
-          </div>
-        </div>
-        <${Btn} variant="primary" style=${{fontSize:12,padding:"9px 16px",flexShrink:0}} onClick=${onOpenWatchSetup}>Set up<//>
-      </div>
-    </div>
-
 
     <div style=${{display:"flex",gap:10,flexWrap:"wrap"}}>
       <${Btn} onClick=${onExport}>Export backup<//>
@@ -3742,85 +3742,227 @@ function BottomSheet({children,title,onClose,fill=false,header=null}){
   </div>`;
 }
 
-// ── Apple Watch setup sheet — two paths, both end fully automatic ──
-function WatchSetupSheet({onClose}){
-  const[path,setPath]=useState("widget");
-  const shortcutURL=`${location.origin}/api/workout?add=1&wt=[Workout Type]&wd=[Duration]&wcal=[Calories]&wstart=[Start Date]`;
-  const Step=({n,children})=>html`<div style=${{display:"flex",gap:12,alignItems:"flex-start",marginBottom:12}}>
-    <div style=${{width:26,height:26,borderRadius:99,flexShrink:0,display:"grid",placeItems:"center",
-      background:"rgba(245,158,11,0.14)",border:"1px solid rgba(245,158,11,0.3)",
-      fontSize:12,fontWeight:800,color:T.accent}}>${n}</div>
-    <div style=${{fontSize:13,fontWeight:500,color:T.textSoft,lineHeight:1.5,paddingTop:3}}>${children}</div>
-  </div>`;
-  return html`<${BottomSheet} onClose=${onClose} title="Apple Watch sync">
-    <div style=${{fontSize:13,fontWeight:500,color:T.textSoft,lineHeight:1.5,marginBottom:16}}>
-      One-time setup. After this, every Watch workout lands in the app automatically — nothing to tap, ever.
+// ── Projects + week planner ──────────────────────────────────
+const fieldLabel={fontSize:10,fontWeight:800,color:T.muted,letterSpacing:0.8,marginBottom:5,textTransform:"uppercase"};
+const pick=on=>({flex:1,padding:"9px 4px",borderRadius:10,cursor:"pointer",fontFamily:"inherit",fontSize:12,fontWeight:700,
+  border:`1px solid ${on?T.accentBorder:T.border}`,background:on?T.accentGlow:T.surface,color:on?T.accent:T.muted});
+function ProjectSheet({project,onSave,onDelete,onClose}){
+  const[p,setP]=useState({title:"",hoursPerWeek:3,totalHours:"",deadline:"",sessionMins:60,prefer:"any",...project});
+  const set=k=>e=>setP(x=>({...x,[k]:e.target.value}));
+  return html`<${BottomSheet} onClose=${onClose} title=${project?"Edit project":"New project"}>
+    <div style=${{marginBottom:12}}><${Label}>What are you working on?<//><input style=${S.input} value=${p.title} onInput=${set("title")} placeholder="e.g. Build my website"/></div>
+    <div style=${{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:12}}>
+      <div><${Label}>Hours a week<//><input type="number" inputMode="decimal" min="0" step="0.5" style=${S.input} value=${p.hoursPerWeek} onInput=${set("hoursPerWeek")}/></div>
+      <div><${Label}>Session (min)<//><input type="number" inputMode="numeric" min="30" step="15" style=${S.input} value=${p.sessionMins} onInput=${set("sessionMins")}/></div>
+      <div><${Label}>Deadline (optional)<//><input type="date" style=${S.input} value=${p.deadline} onInput=${set("deadline")}/></div>
+      <div><${Label}>Total hours (optional)<//><input type="number" inputMode="decimal" min="0" style=${S.input} value=${p.totalHours||""} onInput=${set("totalHours")} placeholder="e.g. 40"/></div>
     </div>
-    <div style=${{display:"flex",gap:4,padding:3,background:"rgba(255,255,255,0.04)",borderRadius:99,marginBottom:18}}>
-      ${[["widget","⌚ Widget sync"],["shortcut","⚡ No extra apps"]].map(([id,label])=>html`
-        <button key=${id} onClick=${()=>setPath(id)} style=${{
-          flex:1,padding:"9px 0",borderRadius:99,fontFamily:"inherit",cursor:"pointer",
-          fontSize:12,fontWeight:800,letterSpacing:0.2,
-          background:path===id?"rgba(245,158,11,0.15)":"transparent",
-          border:path===id?"1px solid rgba(245,158,11,0.3)":"1px solid transparent",
-          color:path===id?T.accent:T.muted,
-        }}>${label}</button>`)}
-    </div>
-    ${path==="widget"?html`
-      <div style=${{fontSize:11,fontWeight:700,color:T.green,marginBottom:12}}>✓ Recommended — also gives you the lock-screen widget and Watch complication</div>
-      <${Step} n="1">Get <b>Scriptable</b> from the App Store (free).<//>
-      <${Step} n="2">
-        <a href="/api/scriptable" download="ScheduleKeeper.scriptable" style=${{
-          display:"inline-flex",alignItems:"center",gap:6,padding:"10px 18px",borderRadius:12,
-          fontSize:13,fontWeight:800,textDecoration:"none",
-          background:"linear-gradient(135deg,rgba(245,158,11,0.18),rgba(245,158,11,0.08))",
-          border:"1px solid rgba(245,158,11,0.35)",color:T.accent,
-        }}>⬇ Get the widget →</a>
-        <div style=${{marginTop:6}}>Tap the downloaded file → <b>Open in Scriptable</b> → <b>Add to My Scripts</b>. That's it.</div>
-      <//>
-      <${Step} n="3">Add the Scriptable widget to your lock screen and set its parameter to this app's URL. <b>Done — workouts sync themselves every 15 minutes.</b><//>
-    `:html`
-      <div style=${{fontSize:11,fontWeight:700,color:T.muted,marginBottom:12}}>Uses only the built-in Shortcuts app · runs silently in the background</div>
-      <${Step} n="1">Open <b>Shortcuts → Automation → +</b> and choose <b>"When any Workout ends"</b>, set to <b>Run Immediately</b>.<//>
-      <${Step} n="2">
-        Add one action: <b>Get Contents of URL</b>, then paste:
-        <button onClick=${()=>{navigator.clipboard?.writeText(shortcutURL).then(()=>showToast("Sync link copied")).catch(()=>{});}} style=${{
-          display:"block",marginTop:8,padding:"10px 14px",borderRadius:12,width:"100%",textAlign:"left",
-          fontFamily:"ui-monospace,monospace",fontSize:10.5,lineHeight:1.5,cursor:"pointer",
-          background:"rgba(45,212,191,0.07)",border:"1px solid rgba(45,212,191,0.25)",color:T.teal,
-          wordBreak:"break-all",
-        }}>${shortcutURL}<span style=${{display:"block",marginTop:6,fontSize:11,fontWeight:800,color:T.accent,fontFamily:"inherit"}}>⧉ Tap to copy</span></button>
-      <//>
-      <${Step} n="3">In the URL, replace each <b>[bracketed]</b> part with the matching variable from the workout (tap the token → select the automation's workout details). <b>Done — it fires after every workout, in the background.</b><//>
-    `}
-    <div style=${{marginTop:6,padding:"10px 12px",borderRadius:12,background:"rgba(255,255,255,0.03)",fontSize:11,color:T.muted,lineHeight:1.5}}>
-      The app checks for new workouts every time you open it — they appear as completed sessions with duration, calories and heart rate.
+    <${Label}>Best time<//>
+    <div style=${{display:"flex",gap:6,marginBottom:16}}>${[["any","Any"],["morning","Before work"],["evening","Evening"]].map(([v,l])=>html`<button key=${v} onClick=${()=>setP(x=>({...x,prefer:v}))} style=${pick(p.prefer===v)}>${l}</button>`)}</div>
+    <div style=${{display:"flex",gap:10}}>
+      ${project?html`<${Btn} onClick=${()=>onDelete(project.id)} variant="danger">Delete<//>`:""}<div style=${{flex:1}}/>
+      <${Btn} onClick=${onClose} variant="ghost">Cancel<//>
+      <${Btn} onClick=${()=>{if(!p.title.trim())return;onSave({...p,id:p.id||uid(),title:p.title.trim(),hoursPerWeek:+p.hoursPerWeek||0,totalHours:+p.totalHours||0,sessionMins:Math.max(30,+p.sessionMins||60),createdAt:p.createdAt||Date.now()});}} variant="primary">Save<//>
     </div>
   <//>`;
 }
+function ProjectsCard({state,mut,onPlan}){
+  const[edit,setEdit]=useState(null);const today=todayISO();
+  const projects=(state.projects||[]).filter(p=>!p.done);
+  return html`<div className="sk-card" style=${{...S.card,marginBottom:14,padding:"14px 16px"}}>
+    <div style=${{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
+      <div style=${{...S.section,marginBottom:0}}>Projects</div>
+      <${Btn} onClick=${()=>setEdit({})} variant="ghost" style=${{fontSize:11,padding:"5px 12px"}}>+ Add<//>
+    </div>
+    ${projects.length?projects.map(p=>{const x=projectStats(p,state.tasks,today);const target=p.hoursPerWeek*60||Math.round((x.needPerWeek||0)*60);
+      const pct=target?Math.min(100,x.weekDone/target*100):0,plan=target?Math.min(100-pct,x.weekPlanned/target*100):0;
+      return html`<div key=${p.id} role="button" onClick=${()=>setEdit(p)} style=${{padding:"9px 0",borderTop:`1px solid ${T.border}`,cursor:"pointer"}}>
+        <div style=${{display:"flex",justifyContent:"space-between",gap:8,marginBottom:6}}>
+          <span style=${{fontSize:13,fontWeight:800,color:T.text,minWidth:0}}>${p.title}</span>
+          <span style=${{fontSize:11,fontWeight:700,color:T.muted,whiteSpace:"nowrap"}}>${fmtMins(x.weekDone)}${target?` of ${fmtMins(target)}`:""}${x.weekPlanned?` · ${fmtMins(x.weekPlanned)} planned`:""}</span>
+        </div>
+        <div style=${{height:5,borderRadius:99,background:"rgba(255,255,255,0.06)",overflow:"hidden",display:"flex"}}>
+          <div style=${{width:pct+"%",background:T.green}}/><div style=${{width:plan+"%",background:"rgba(245,158,11,0.45)"}}/></div>
+        ${p.deadline?html`<div style=${{fontSize:10.5,marginTop:5,color:x.daysLeft<0||x.needPerWeek>p.hoursPerWeek+0.25?T.amber:T.muted}}>${x.daysLeft<0?"Deadline passed":`${x.daysLeft} days left`}${x.needPerWeek!=null&&x.daysLeft>0?` · needs about ${x.needPerWeek.toFixed(1)}h a week`:""}</div>`:""}
+      </div>`;}):html`<div style=${{fontSize:12,color:T.muted,lineHeight:1.5,marginBottom:4}}>Add what else you're working on and how many hours a week it deserves. The planner finds time for it around work, training and rest.</div>`}
+    <${Btn} onClick=${onPlan} variant="primary" style=${{width:"100%",marginTop:12,fontSize:12.5}}>Plan my week<//>
+    ${edit?html`<${ProjectSheet} project=${edit.id?edit:null} onClose=${()=>setEdit(null)}
+      onSave=${p=>{mut(s=>({projects:(s.projects||[]).some(x=>x.id===p.id)?s.projects.map(x=>x.id===p.id?p:x):[...(s.projects||[]),p]}));setEdit(null);showToast("Project saved");}}
+      onDelete=${id=>{mut(s=>({projects:s.projects.filter(x=>x.id!==id),tasks:s.tasks.filter(t=>t.projectId!==id||t.completed)}));setEdit(null);showToast("Project deleted");}}/>`:""}
+  </div>`;
+}
+function PlanSheet({state,onApply,onClose}){
+  const[next,setNext]=useState(new Date().getDay()===0);
+  const plan=useMemo(()=>planWeek(planCtx(state),{from:next?isoDate(addDays(new Date(),7)):undefined,recovery:recoveryNow(state)}),[next,state]);
+  const[off,setOff]=useState({});
+  const id=t=>`${t.date}${t.time}${t.title}`,chosen=plan.tasks.filter(t=>!off[id(t)]);
+  const byDay=plan.tasks.reduce((a,t)=>{(a[t.date]=a[t.date]||[]).push(t);return a;},{});
+  return html`<${BottomSheet} onClose=${onClose} title="Plan my week">
+    <div style=${{display:"flex",gap:6,marginBottom:12}}>${[[false,"Rest of this week"],[true,"Next week"]].map(([v,l])=>html`<button key=${l} onClick=${()=>{setNext(v);setOff({});}} style=${pick(next===v)}>${l}</button>`)}</div>
+    <div style=${{fontSize:12,color:T.muted,lineHeight:1.5,marginBottom:12}}>Fills your training targets and project hours into time that's free around work${(state.busy||[]).length?", your calendar":""} and sleep. Nothing you've already planned moves. Untick what you don't want.</div>
+    ${plan.notes.map((n,i)=>html`<div key=${i} style=${{fontSize:12,color:T.amber,lineHeight:1.45,padding:"8px 10px",borderRadius:10,background:"rgba(251,191,36,0.07)",marginBottom:6}}>${n}</div>`)}
+    ${!plan.tasks.length?html`<div style=${{fontSize:13,color:T.textSoft,padding:"14px 0"}}>${plan.notes.length?"There's no free time left to use.":"You're fully planned: targets and project hours are covered."}</div>`:""}
+    ${Object.entries(byDay).map(([d,ts])=>html`<div key=${d} style=${{marginTop:12}}>
+      <div style=${{...fieldLabel,marginBottom:6}}>${fmtDayLong(d)}</div>
+      ${ts.map(t=>{const on=!off[id(t)];return html`<label key=${id(t)} style=${{display:"flex",alignItems:"center",gap:10,padding:"8px 0",borderTop:`1px solid ${T.border}`,cursor:"pointer",opacity:on?1:0.4}}>
+        <input type="checkbox" checked=${on} onChange=${()=>setOff(o=>({...o,[id(t)]:on}))} style=${{width:18,height:18,accentColor:T.accent}}/>
+        <span style=${{color:CATS[t.category].color,width:16,textAlign:"center"}}>${CATS[t.category].icon}</span>
+        <span style=${{flex:1,fontSize:13,fontWeight:700,color:T.text}}>${t.title}</span>
+        <span style=${{fontSize:11.5,color:T.muted,whiteSpace:"nowrap",...TYPE.num}}>${fmtTime(t.time)} · ${fmtMins(t.duration)}</span></label>`;})}
+    </div>`)}
+    ${plan.tasks.length?html`<${Btn} disabled=${!chosen.length} onClick=${()=>onApply(chosen)} variant="primary" style=${{width:"100%",marginTop:16}}>Add ${chosen.length} to my schedule<//>`:""}
+  <//>`;
+}
 
-function TaskModal({task,initialDate,onSave,onDelete,onClose}){
+// ── Apple Health ─────────────────────────────────────────────
+const HEALTH_GOALS={steps:10000,activeKcal:500,exerciseMin:30,standHrs:12};
+const HEALTH_META={steps:["Steps",""],activeKcal:["Move","kcal"],exerciseMin:["Exercise","min"],standHrs:["Stand","hrs"],restingHR:["Resting HR","bpm"],hrv:["HRV","ms"],vo2max:["Cardio fitness","VO₂"]};
+function AppleHealthCard({log,goals,onOpen,onSetup}){
+  const g={...HEALTH_GOALS,...goals},has=HEALTH_FIELDS.some(k=>log[k]!=null);
+  const bar=(k,c)=>{const v=log[k],pct=v!=null?Math.min(100,v/g[k]*100):0;return html`<div key=${k}>
+    <div style=${{display:"flex",justifyContent:"space-between",alignItems:"baseline",marginBottom:4}}>
+      <span style=${{fontSize:11,fontWeight:800,color:T.textSoft}}>${HEALTH_META[k][0]}</span>
+      <span style=${{fontSize:13,fontWeight:900,color:v!=null?T.text:T.muted,...TYPE.num}}>${v!=null?v.toLocaleString():"–"}<span style=${{fontSize:10,color:T.muted,fontWeight:700}}> / ${g[k].toLocaleString()} ${HEALTH_META[k][1]}</span></span></div>
+    <div style=${{height:6,borderRadius:99,background:"rgba(255,255,255,0.06)",overflow:"hidden"}}><div style=${{height:"100%",width:pct+"%",borderRadius:99,background:c,transition:"width 0.5s var(--ease-out)"}}/></div></div>`;};
+  return html`<div className="sk-card" style=${{...S.card,marginBottom:14}}>
+    <div style=${{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
+      <div><div style=${{...S.section,marginBottom:0}}>Activity</div>
+        <div style=${{fontSize:10.5,color:T.muted,marginTop:3}}>${log.appleSyncedAt?`Updated ${new Date(log.appleSyncedAt).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"})}`:"No Watch data today"}</div></div>
+      <${Btn} onClick=${onOpen} variant=${has?"ghost":"accent"} style=${{fontSize:11,padding:"6px 12px"}}>${has?"Update":"Add today's"}<//>
+    </div>
+    <div style=${{display:"grid",gridTemplateColumns:"1fr",gap:10}}>${bar("steps",T.blue)}${bar("activeKcal","#f43f5e")}${bar("exerciseMin","#84cc16")}${bar("standHrs","#22d3ee")}</div>
+    ${["restingHR","hrv","vo2max"].some(k=>log[k]!=null)?html`<div style=${{display:"flex",gap:16,marginTop:12,flexWrap:"wrap"}}>${["restingHR","hrv","vo2max"].filter(k=>log[k]!=null).map(k=>html`<span key=${k} style=${{fontSize:11.5,color:T.muted}}>${HEALTH_META[k][0]} <b style=${{color:T.text}}>${log[k]}</b> ${HEALTH_META[k][1]}</span>`)}</div>`:""}
+    <button onClick=${onSetup} style=${{marginTop:12,background:"none",border:"none",padding:0,color:T.accent,fontSize:11.5,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>Bring in Apple Watch data →</button>
+  </div>`;
+}
+function HealthSheet({log,goals,onSave,onClose}){
+  const[v,setV]=useState(()=>Object.fromEntries(HEALTH_FIELDS.map(k=>[k,log[k]??""])));const[extra,setExtra]=useState({});const[g,setG]=useState({...HEALTH_GOALS,...goals});const[msg,setMsg]=useState("");
+  const paste=async()=>{let t="";try{t=await navigator.clipboard.readText();}catch{setMsg("Your phone didn't allow the paste. Type the numbers in below.");return;}
+    const h=parseHealthText(t);const n=HEALTH_FIELDS.filter(k=>h[k]!=null);
+    if(!n.length&&!h.bed){setMsg("No health numbers on the clipboard. Run the Health shortcut first, then paste.");return;}
+    if(h.date&&h.date!==todayISO()){setMsg(`Those numbers are from ${h.date}. Run the shortcut again.`);return;}
+    setV(x=>({...x,...Object.fromEntries(n.map(k=>[k,h[k]]))}));setExtra({bed:h.bed,wake:h.wake});setMsg(`Got ${n.map(k=>HEALTH_META[k][0].toLowerCase()).concat(h.bed&&h.wake?["sleep"]:[]).join(", ")}. Check and save.`);};
+  const input=(val,on)=>html`<input type="number" inputMode="decimal" style=${{...S.input,padding:"9px 11px"}} value=${val} onInput=${e=>on(e.target.value)}/>`;
+  return html`<${BottomSheet} onClose=${onClose} title="Today's activity">
+    <${Btn} onClick=${paste} variant="accent" style=${{width:"100%",marginBottom:10}}>Paste from Health shortcut<//>
+    ${msg?html`<div style=${{fontSize:12,color:T.textSoft,marginBottom:10,lineHeight:1.45}}>${msg}</div>`:""}
+    <div style=${{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:14}}>${HEALTH_FIELDS.map(k=>html`<div key=${k}><div style=${fieldLabel}>${HEALTH_META[k].filter(Boolean).join(" · ")}</div>${input(v[k],x=>setV(o=>({...o,[k]:x})))}</div>`)}</div>
+    <div style=${{...S.section,marginBottom:8}}>Daily goals</div>
+    <div style=${{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:16}}>${Object.keys(HEALTH_GOALS).map(k=>html`<div key=${k}><div style=${fieldLabel}>${HEALTH_META[k][0]}</div>${input(g[k],x=>setG(o=>({...o,[k]:x})))}</div>`)}</div>
+    <${Btn} onClick=${()=>onSave(parseHealthText(Object.fromEntries([...Object.entries(v).map(([k,x])=>[({activeKcal:"move",exerciseMin:"exercise",standHrs:"stand",restingHR:"rhr"})[k]||k,x]),...Object.entries(extra).filter(([,x])=>x)])),Object.fromEntries(Object.entries(g).map(([k,x])=>[k,+x>0?+x:HEALTH_GOALS[k]])))} variant="primary" style=${{width:"100%"}}>Save<//>
+  <//>`;
+}
+
+// ── Connect iPhone & Watch ───────────────────────────────────
+function CopyBox({text,label}){
+  return html`<button onClick=${()=>navigator.clipboard?.writeText(text).then(()=>showToast("Copied")).catch(()=>showToast("Couldn't copy"))} style=${{display:"block",margin:"8px 0",padding:"10px 12px",borderRadius:12,width:"100%",textAlign:"left",cursor:"pointer",
+    background:"rgba(45,212,191,0.07)",border:"1px solid rgba(45,212,191,0.25)",color:T.teal,fontFamily:"ui-monospace,monospace",fontSize:11,lineHeight:1.55,whiteSpace:"pre-wrap",wordBreak:"break-all"}}>${text.replace(appKey()||"\u0000","••••••")}<span style=${{display:"block",marginTop:6,fontFamily:"ui-rounded,system-ui,sans-serif",fontWeight:800,color:T.accent}}>Tap to copy${label?` ${label}`:""}</span></button>`;
+}
+function WatchSetupSheet({onClose,onOpenSettings}){
+  const[tab,setTab]=useState("health");const cloud=cloudOn(),o=location.origin,k=encodeURIComponent(appKey());
+  const Step=(n,c)=>html`<div style=${{display:"flex",gap:12,marginBottom:14}}><div style=${{width:24,height:24,borderRadius:99,flexShrink:0,display:"grid",placeItems:"center",background:"rgba(245,158,11,0.14)",border:"1px solid rgba(245,158,11,0.3)",fontSize:12,fontWeight:800,color:T.accent}}>${n}</div>
+    <div style=${{flex:1,minWidth:0,fontSize:13,color:T.textSoft,lineHeight:1.5,paddingTop:2}}>${c}</div></div>`;
+  const need=what=>html`<div style=${{padding:"12px 14px",borderRadius:12,background:"rgba(251,191,36,0.07)",border:"1px solid rgba(251,191,36,0.22)",fontSize:12.5,color:T.textSoft,lineHeight:1.5}}>${what} needs the cloud switched on first. <button onClick=${onOpenSettings} style=${{background:"none",border:"none",padding:0,color:T.accent,fontWeight:800,fontFamily:"inherit",fontSize:12.5,cursor:"pointer"}}>Open Connections →</button></div>`;
+  return html`<${BottomSheet} onClose=${onClose} title="Connect iPhone & Watch">
+    <div style=${{display:"flex",gap:6,marginBottom:16}}>${[["health","Activity"],["workouts","Workouts"],["reminders","Reminders"]].map(([v,l])=>html`<button key=${v} onClick=${()=>setTab(v)} style=${pick(tab===v)}>${l}</button>`)}</div>
+    ${tab==="health"?html`
+      <div style=${{fontSize:12.5,color:T.muted,lineHeight:1.5,marginBottom:14}}>Apple only lets its own apps read Health data, so a shortcut passes your day's totals across. You build it once.</div>
+      ${Step(1,html`In <b>Shortcuts</b>, tap <b>+</b>. Add <b>Find Health Samples</b>, set the type to <b>Steps</b> and the start date to <b>today</b>, then add <b>Calculate Statistics → Sum</b>.`)}
+      ${Step(2,html`Do the same for <b>Active Energy</b> and <b>Exercise Minutes</b>. For <b>Resting Heart Rate</b> and <b>Heart Rate Variability</b>, sort by latest and limit to 1 instead of adding up.`)}
+      ${Step(3,html`Add a <b>Text</b> action with these lines, and put each result after its label. Leave out any you don't want.<${CopyBox} text=${"steps: \nmove: \nexercise: \nrhr: \nhrv: "}/>`)}
+      ${cloud?html`${Step(4,html`Add <b>Get Contents of URL</b> with this address. Set the method to <b>POST</b>, the body to <b>JSON</b>, and add a text field called <b>data</b> holding the Text from step 3.<${CopyBox} text=${`${o}/api/health?k=${k}`}/>`)}
+        ${Step(5,html`In <b>Automation</b>, run it every day at a time you're usually on your phone, set to <b>Run Immediately</b>. Health data may not be readable while the phone is locked.`)}`
+      :html`${Step(4,html`Add <b>Copy to Clipboard</b>. Run the shortcut, open <b>Health → Update</b> here and tap <b>Paste from Health shortcut</b>.`)}${need("Doing this automatically")}`}`:""}
+    ${tab==="workouts"?(cloud?html`
+      <div style=${{fontSize:12.5,color:T.muted,lineHeight:1.5,marginBottom:14}}>When you finish a workout on your Watch, the matching session here gets ticked off. If there isn't one, it's added.</div>
+      ${Step(1,html`In <b>Shortcuts → Automation → +</b>, choose <b>Apple Watch Workout</b>, set it to <b>Ends</b> and <b>Run Immediately</b>.`)}
+      ${Step(2,html`Add <b>Get Contents of URL</b> and paste this:<${CopyBox} text=${`${o}/api/workout?add=1&k=${k}&wt=TYPE&wd=DURATION&wcal=CALORIES&wstart=START`}/>`)}
+      ${Step(3,html`Replace each word in capitals with the matching detail of the workout (tap <b>Shortcut Input</b> and pick the detail). If one isn't offered, delete that part. Only TYPE is needed.`)}`:need("Automatic workouts")):""}
+    ${tab==="reminders"?(cloud?html`
+      <div style=${{fontSize:12.5,color:T.muted,lineHeight:1.5,marginBottom:14}}>Your next 7 days appear in a <b>Feliz Dias</b> list in Apple Reminders, with alerts on your iPhone and Watch. Tick them there or here. Your calendar is read so planning works around it.</div>
+      ${Step(1,html`Get <b>Scriptable</b> from the App Store (free).`)}
+      ${Step(2,html`<a href=${`/api/scriptable?k=${k}`} download="FelizDias.scriptable" style=${{display:"inline-block",padding:"10px 16px",borderRadius:12,fontWeight:800,textDecoration:"none",background:T.accentGlow,border:`1px solid ${T.accentBorder}`,color:T.accent}}>Get the widget</a><div style=${{marginTop:8}}>Open the file in Scriptable and tap <b>Add to My Scripts</b>. It contains your private key, so don't share it.</div>`)}
+      ${Step(3,html`Tap the script once to run it, and allow <b>Reminders</b> and <b>Calendar</b>.`)}
+      ${Step(4,html`Add a <b>Scriptable</b> widget to your Home or Lock Screen and choose this script. It syncs each time iOS refreshes the widget, usually a few times an hour, so changes aren't instant.`)}
+      <div style=${{fontSize:12,color:T.muted,lineHeight:1.5}}>To add by voice: “Hey Siri, add buy boots to my Feliz Dias list.”</div>`:need("Reminders sync")):""}
+  <//>`;
+}
+
+// ── Settings: connections, working week ──────────────────────
+function ConnectionsCard({state,onSync,onRestore,onSetup}){
+  const[key,setKey]=useState(appKey()),[st,setSt]=useState(null),[err,setErr]=useState(""),[busy,setBusy]=useState(false),[choice,setChoice]=useState(null);
+  const check=async k=>{setBusy(true);setErr("");try{const s=await api("/api/status",{key:k});setSt(s);return s;}catch(e){setSt(null);setErr(e.code==="no_app_key"?"The server has no key yet. Do steps 1 and 2 above, then try again.":e.code==="bad_app_key"?"That doesn't match SK_TOKEN in Vercel.":e.message);return null;}finally{setBusy(false);}};
+  useEffect(()=>{if(appKey())check(appKey());},[]);
+  const connect=async()=>{const k=key.trim();if(!k)return;const s=await check(k);if(!s)return;ls.set("sk-appkey",k);
+    if(!s.storage){showToast("Key saved");return;}
+    if(cloudOn()){onSync();return;}
+    try{const c=await api("/api/sync",{key:k});if(c.tasks?.length&&c.savedAt){setChoice(c);return;}}catch(e){setErr(e.message);return;}
+    turnOn();};
+  const turnOn=()=>{ls.set("sk-cloud","1");setChoice(null);onSync();showToast("Cloud is on");};
+  const row=(label,ok,detail)=>html`<div style=${{display:"flex",gap:10,padding:"8px 0",borderTop:`1px solid ${T.border}`}}>
+    <span style=${{width:16,color:ok?T.green:T.amber,fontWeight:900}}>${ok?"✓":"!"}</span><div style=${{flex:1}}><div style=${{fontSize:13,fontWeight:700,color:T.text}}>${label}</div><div style=${{fontSize:11.5,color:T.muted,lineHeight:1.45}}>${detail}</div></div></div>`;
+  return html`<div id="connections" style=${{...S.card,marginBottom:10}}>
+    <div style=${{...S.section,marginBottom:8}}>Connections</div>
+    ${!st?html`<div style=${{fontSize:12,color:T.muted,lineHeight:1.6,marginBottom:12}}>Turns on Claude, backup, Watch data and Reminders. A private key keeps your data yours, because the app's web address is public.<br/><b style=${{color:T.textSoft}}>1.</b> In Vercel → Settings → Environment Variables, add <b style=${{color:T.textSoft}}>SK_TOKEN</b> with a long password.<br/><b style=${{color:T.textSoft}}>2.</b> Redeploy.<br/><b style=${{color:T.textSoft}}>3.</b> Enter the same password here.</div>`:""}
+    <div style=${{display:"flex",gap:8,marginBottom:8}}><input type="password" autocomplete="off" aria-label="App key" style=${{...S.input,flex:1,minWidth:0}} value=${key} onInput=${e=>setKey(e.target.value)} placeholder="App key"/>
+      <${Btn} onClick=${connect} disabled=${busy||!key.trim()} variant="primary" style=${{fontSize:12,padding:"8px 14px"}}>${busy?"Checking…":"Connect"}<//></div>
+    ${!appKey()&&!key?html`<button onClick=${()=>{const k=[...crypto.getRandomValues(new Uint8Array(18))].map(b=>b.toString(36).padStart(2,"0")).join("").slice(0,28);setKey(k);navigator.clipboard?.writeText(k).then(()=>showToast("Key copied. Paste it into Vercel")).catch(()=>{});}} style=${{background:"none",border:"none",padding:0,marginBottom:8,color:T.accent,fontSize:11.5,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>Make a strong key and copy it</button>`:""}
+    ${err?html`<div role="alert" style=${{fontSize:12,color:T.amber,lineHeight:1.45,marginBottom:8}}>${err}</div>`:""}
+    ${choice?html`<div style=${{padding:"12px",borderRadius:12,background:"rgba(245,158,11,0.07)",border:`1px solid ${T.accentBorder}`,marginBottom:8}}>
+      <div style=${{fontSize:12.5,color:T.textSoft,lineHeight:1.5,marginBottom:10}}>There's a cloud copy from <b>${new Date(choice.savedAt).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})}</b> with ${choice.tasks.length} tasks. This phone has ${state.tasks.length}. Which one do you want to keep?</div>
+      <div style=${{display:"flex",gap:8}}><${Btn} onClick=${()=>{onRestore(choice);turnOn();}} variant="primary" style=${{flex:1,fontSize:12,padding:"9px 6px"}}>Cloud copy<//><${Btn} onClick=${turnOn} variant="ghost" style=${{flex:1,fontSize:12,padding:"9px 6px"}}>This phone<//></div></div>`:""}
+    ${st?html`
+      ${row("Claude",st.coach,st.coach?"Coach can talk, plan and adapt.":st.coachError)}
+      ${row("Backup & sync",st.storage&&cloudOn(),!st.storage?`${st.storageError}. Add Redis there, connect it to this project, then redeploy.`:cloudOn()?(state.lastCloudSync?`Synced ${new Date(state.lastCloudSync).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})}`:"On"):"Tap Connect to switch it on.")}
+      <div style=${{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}><${Btn} onClick=${onSetup} variant="accent" style=${{fontSize:12,padding:"9px 14px"}}>Set up iPhone & Watch<//>${cloudOn()?html`<${Btn} onClick=${onSync} variant="ghost" style=${{fontSize:12,padding:"9px 14px"}}>Sync now<//>`:""}</div>`:""}
+  </div>`;
+}
+function WorkingWeekCard({settings,onUpdate}){
+  const wh=settings.workHours||DEFAULT_WORK,c=settings.constraints||{};const time={...S.input,padding:"7px 6px",fontSize:13,flex:1,minWidth:0};
+  const set=(d,v)=>onUpdate({workHours:{...wh,[d]:v}});
+  return html`<div style=${{...S.card,marginBottom:10}}>
+    <div style=${{...S.section,marginBottom:4}}>Your week</div>
+    <div style=${{fontSize:12,color:T.muted,marginBottom:10,lineHeight:1.5}}>The planner and Coach only use time outside these hours.</div>
+    <div style=${{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:12}}>${[["wake","Wake","05:00"],["bed","Bed","21:00"]].map(([k,l,def])=>html`<div key=${k}><div style=${fieldLabel}>${l}</div><input type="time" style=${{...S.input,padding:"8px 10px"}} value=${c[k]||def} onInput=${e=>e.target.value&&onUpdate({constraints:{...c,[k]:e.target.value}})}/></div>`)}</div>
+    <div style=${fieldLabel}>Work</div>
+    ${[1,2,3,4,5,6,0].map(d=>html`<div key=${d} style=${{display:"flex",alignItems:"center",gap:8,padding:"5px 0",minHeight:44}}>
+      <label style=${{display:"flex",alignItems:"center",gap:8,width:74,fontSize:13,fontWeight:700,color:wh[d]?T.text:T.muted}}><input type="checkbox" checked=${!!wh[d]} onChange=${e=>set(d,e.target.checked?["09:00","17:00"]:null)} style=${{width:17,height:17,accentColor:T.accent}}/>${DOW_LONG[d].slice(0,3)}</label>
+      ${wh[d]?html`<input type="time" aria-label=${`${DOW_LONG[d]} start`} style=${time} value=${wh[d][0]} onInput=${e=>e.target.value&&set(d,[e.target.value,wh[d][1]])}/><span style=${{color:T.muted}}>–</span><input type="time" aria-label=${`${DOW_LONG[d]} finish`} style=${time} value=${wh[d][1]} onInput=${e=>e.target.value&&set(d,[wh[d][0],e.target.value])}/>`:html`<span style=${{fontSize:12,color:T.muted}}>Off</span>`}</div>`)}
+    <div style=${{...fieldLabel,marginTop:10}}>Keep free of project work</div>
+    <select style=${{...S.input,padding:"9px 10px"}} value=${settings.freeDay??""} onChange=${e=>onUpdate({freeDay:e.target.value===""?null:+e.target.value})}><option value="">No fixed day</option>${[1,2,3,4,5,6,0].map(d=>html`<option key=${d} value=${d}>${DOW_LONG[d]}</option>`)}</select>
+  </div>`;
+}
+
+function TaskModal({task,initialDate,ctx,onSave,onDelete,onClose}){
   const [title,setTitle]=useState(task?.title||"");
   const [date,setDate]=useState(task?.date||initialDate||todayISO());
   const [time,setTime]=useState(task?.time||"");
   const [cat,setCat]=useState(task?.category||"other");
   const [notes,setNotes]=useState(task?.notes||"");
   const [done,setDone]=useState(task?.completed||false);
+  const [mins,setMins]=useState(task?.duration||"");
+  const [projectId,setProjectId]=useState(task?.projectId||"");
+  const projects=ctx.projects.filter(p=>!p.done||p.id===projectId);
+  const clash=time&&date>=todayISO()&&!done?[...new Set(conflictsFor(ctx,{date,time,duration:+mins||taskMinutes({title,category:cat})},task?.id))]:[];
   useEffect(()=>{ if(title&&!task){ const d=detectCat(title); if(d!=="other")setCat(d); } },[title]);
-  const save=()=>{ if(!title.trim())return; onSave({id:task?.id||uid(),title:title.trim(),date,time,category:cat,notes,completed:done,planKey:task?.planKey||"",createdAt:task?.createdAt||Date.now()}); };
+  const save=()=>{ if(!title.trim())return; onSave({id:task?.id||uid(),title:title.trim(),date,time,category:cat,notes,duration:+mins||undefined,projectId:cat==="project"?projectId||undefined:undefined,completed:done,...(done!==!!task?.completed?{completedAt:done?Date.now():null,...(done?{}:{reopenedAt:Date.now()})}:{}),planKey:task?.planKey||"",createdAt:task?.createdAt||Date.now()}); };
   return html`<${BottomSheet} onClose=${onClose} title=${task?"Edit task":"Add task"}>
     <div style=${{marginBottom:12}}><${Label}>Title<//>
       <input style=${S.input} value=${title} onInput=${e=>setTitle(e.target.value)} placeholder="e.g. Run 30min easy" autoFocus/>
     </div>
-    <div style=${{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:12}}>
-      <div><${Label}>Date<//>  <input type="date" style=${S.input} value=${date} onInput=${e=>setDate(e.target.value)}/></div>
+    <div style=${{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:10,marginBottom:12}}>
+      <div style=${{gridColumn:"1 / -1"}}><${Label}>Date<//>  <input type="date" style=${S.input} value=${date} onInput=${e=>setDate(e.target.value)}/></div>
       <div><${Label}>Time<//>  <input type="time" style=${S.input} value=${time} onInput=${e=>setTime(e.target.value)}/></div>
+      <div><${Label}>Minutes<//><input type="number" inputMode="numeric" min="5" step="5" style=${S.input} value=${mins} onInput=${e=>setMins(e.target.value)} placeholder=${taskMinutes({title,category:cat})}/></div>
     </div>
+    ${clash.length?html`<div style=${{fontSize:12,color:T.amber,margin:"-4px 0 12px"}}>Overlaps ${clash.join(", ")}</div>`:""}
     <div style=${{marginBottom:12}}><${Label}>Category<//>
       <div style=${{display:"flex",gap:6,flexWrap:"wrap"}}>
         ${Object.entries(CATS).map(([k,c])=>html`<${Chip} key=${k} active=${cat===k} onClick=${()=>setCat(k)}>${c.emoji} ${c.label}<//>`) }
       </div>
     </div>
+    ${cat==="project"&&projects.length?html`<div style=${{marginBottom:12}}><${Label}>Project<//>
+      <select style=${S.input} value=${projectId} onChange=${e=>setProjectId(e.target.value)}><option value="">None</option>${projects.map(p=>html`<option key=${p.id} value=${p.id}>${p.title}</option>`)}</select></div>`:""}
     <div style=${{marginBottom:14}}><${Label}>Notes<//>
       <textarea style=${{...S.input,minHeight:60,resize:"none"}} value=${notes} onInput=${e=>setNotes(e.target.value)} placeholder="Optional..."/>
     </div>
@@ -3887,24 +4029,28 @@ function mapAppleWorkout(type){
 }
 const workoutTitle=t=>{const s=t||"Workout";return s.charAt(0).toUpperCase()+s.slice(1).replace(/[_-]+/g," ");};
 
-// Turn server-side Watch workouts into completed tasks (dedup by hkStart + legacy match)
+// Watch workouts tick off the matching planned session, or are added as completed ones
 function ingestWorkouts(tasks,workouts){
+  let list=tasks,n=0;
   const seen=new Set(tasks.map(t=>t.hkStart).filter(Boolean));
   const cutoff=new Date(Date.now()-7*864e5).toISOString();
-  const out=[];
   for(const w of workouts){
     if(!w?.start||w.start<cutoff||seen.has(w.start))continue;
-    const date=w.start.slice(0,10),cat=mapAppleWorkout(w.type),title=workoutTitle(w.type);
-    if(tasks.some(t=>t.fromAppleHealth&&t.date===date&&t.category===cat&&t.title===title))continue;
+    const at=new Date(w.start),date=isoDate(at),cat=mapAppleWorkout(w.type),title=workoutTitle(w.type);
+    if(list.some(t=>t.fromAppleHealth&&!t.hkStart&&t.date===date&&t.category===cat&&t.title===title))continue;
     const notes=[w.duration&&`${Math.round(w.duration)}min`,w.calories&&`${Math.round(w.calories)} kcal`,
       w.avgHR&&`${Math.round(w.avgHR)}bpm avg`,w.distance&&`${(+w.distance).toFixed(1)}km`].filter(Boolean);
-    out.push({id:uid(),date,time:w.start.slice(11,16),title,category:cat,
+    const mins=at.getHours()*60+at.getMinutes();n++;seen.add(w.start);
+    const planned=list.filter(t=>t.date===date&&t.category===cat&&!t.hkStart&&!t.fromAppleHealth)
+      .sort((a,b)=>Math.abs((hhmmToMins(a.time)??mins)-mins)-Math.abs((hhmmToMins(b.time)??mins)-mins))[0];
+    if(planned){list=list.map(t=>t.id!==planned.id?t:{...t,completed:true,completedAt:t.completedAt||Date.parse(w.end||w.start),hkStart:w.start,duration:w.duration||t.duration,
+      notes:[t.notes,notes.length?`⌚ ${notes.join(" · ")}`:""].filter(Boolean).join("\n")});continue;}
+    list=[...list,{id:uid(),date,time:`${pad2(at.getHours())}:${pad2(at.getMinutes())}`,duration:w.duration||undefined,title,category:cat,
       notes:notes.join(" · ")+(notes.length?" [Apple Health]":"[Apple Health]"),
       completed:true,completedAt:Date.parse(w.end||w.start)||Date.now(),createdAt:Date.now(),
-      fromAppleHealth:true,hkStart:w.start});
-    seen.add(w.start);
+      fromAppleHealth:true,hkStart:w.start}];
   }
-  return out;
+  return{list,n};
 }
 
 // ── Whole-food fuel plans per workout category ────────────────
@@ -4771,7 +4917,7 @@ function NutritionView({foodLogs,macroTargets,onUpsertFoodLog,tasks,settings,onU
     setAnalyzing(true);
     try{
       const body=imgData?{imageBase64:imgData.base64,mimeType:imgData.mimeType}:{foodText:foodText.trim()};
-      const res=await fetch("/api/nutrition",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+      const res=await fetch("/api/nutrition",{method:"POST",headers:{"Content-Type":"application/json","x-app-key":appKey()},body:JSON.stringify(body)});
       if(!res.ok)throw new Error(`HTTP ${res.status}`);
       const data=await res.json();
       if(data.error){
@@ -4988,7 +5134,7 @@ function NutritionView({foodLogs,macroTargets,onUpsertFoodLog,tasks,settings,onU
   </div>`;
 }
 
-function HealthView({tasks,healthLogs,onUpsertLog,foodLogs,settings,onUpsertFoodLog,onUpdateSettings,workouts=[],lastWorkoutSync,onOpenWatchSetup}){
+function HealthView({tasks,healthLogs,onUpsertLog,foodLogs,settings,onUpsertFoodLog,onUpdateSettings,workouts=[],lastWorkoutSync,onOpenWatchSetup,onOpenActivity}){
   const[healthTab,setHealthTab]=useState("health");
   
   const today=todayISO();
@@ -5019,21 +5165,7 @@ function HealthView({tasks,healthLogs,onUpsertLog,foodLogs,settings,onUpsertFood
     ${healthTab==="nutrition"?html`<${NutritionView} foodLogs=${foodLogs||{}} macroTargets=${settings?.macroTargets} onUpsertFoodLog=${onUpsertFoodLog} tasks=${tasks} settings=${settings} onUpdateSettings=${onUpdateSettings}/>`:null}
     ${healthTab==="health"?html`<div style=${{display:"contents"}}>
 
-    <!-- Watch status chip -->
-    ${(()=>{
-      const fresh=lastWorkoutSync&&Date.now()-lastWorkoutSync<864e5;
-      return html`<button className="sk-press" onClick=${onOpenWatchSetup} style=${{
-        display:"inline-flex",alignItems:"center",gap:7,marginBottom:12,
-        padding:"7px 14px",borderRadius:999,fontFamily:"inherit",cursor:"pointer",
-        background:fresh?"rgba(52,211,153,0.08)":"rgba(255,255,255,0.04)",
-        border:fresh?"1px solid rgba(52,211,153,0.25)":"1px solid rgba(255,255,255,0.08)",
-        fontSize:11,fontWeight:700,color:fresh?T.green:T.muted,
-      }}>
-        <span style=${{width:6,height:6,borderRadius:99,background:fresh?T.green:T.muted,flexShrink:0}}/>
-        ⌚ ${fresh?`Watch · synced ${new Date(lastWorkoutSync).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"})}`:"Watch · tap to set up"}
-      </button>`;
-    })()}
-
+    <${AppleHealthCard} log=${log} goals=${settings?.healthGoals} onOpen=${onOpenActivity} onSetup=${onOpenWatchSetup}/>
 
     <!-- Recent Watch workouts -->
     ${workouts.length>0?(()=>{
@@ -5081,7 +5213,7 @@ function HealthView({tasks,healthLogs,onUpsertLog,foodLogs,settings,onUpsertFood
         <button onClick=${()=>setSleepModal(true)} style=${{background:T.accentGlow,border:`1px solid ${T.accentBorder}`,borderRadius:9,padding:"5px 13px",color:T.accent,fontSize:11,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>${log.sleep?"Edit":"Log"}</button>
       </div>
       ${log.sleep?html`<div style=${{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:6}}>
-        ${[{label:"Duration",v:sleepHrs||"-",c:T.blue},{label:"Quality",v:`${log.sleep.quality}/5`,c:T.blue},{label:"Wake",v:fmtTime(log.sleep.wakeTime)||"-",c:T.blue}]
+        ${[{label:"Duration",v:sleepHrs||"-",c:T.blue},{label:"Quality",v:log.sleep.quality?`${log.sleep.quality}/5`:"-",c:T.blue},{label:"Wake",v:fmtTime(log.sleep.wakeTime)||"-",c:T.blue}]
           .map(m=>html`<div style=${{textAlign:"center",background:"rgba(255,255,255,0.03)",borderRadius:10,padding:"8px 4px"}}>
             <div style=${{fontSize:15,fontWeight:900,color:m.c}}>${m.v}</div>
             <div style=${{fontSize:9,color:T.muted,fontWeight:700,marginTop:2,letterSpacing:0.5}}>${m.label}</div>
@@ -5489,6 +5621,8 @@ function App(){
   const [readiness,setReadiness]=useState(null);
   const [showCheckin,setShowCheckin]=useState(false);
   const [watchSheet,setWatchSheet]=useState(false);
+  const [planOpen,setPlanOpen]=useState(false);
+  const [healthSheet,setHealthSheet]=useState(false);
   const toastReady=useCallback(fn=>{ _toast.fn=fn; },[]);
   const xpToastReady=useCallback(fn=>{ _xpToast.fn=fn; });
 
@@ -5559,13 +5693,6 @@ function App(){
         setState({tasks:seedTasks(),habits:seedHabits(),habitLogs:{},chores:[],choreLogs:{},healthLogs:{},foodLogs:{},notes:{},goals:[],trainingPlans:[],xp:0,retentionStartDate:null,retentionLastMilestone:0,settings:{...DEF_SETTINGS}});
       }
       setReady(true);
-      // Sync XP from server — take the higher value to prevent cross-device loss
-      fetch(SYNC_URL).then(r=>r.json()).then(serverState=>{
-        if(serverState?.xp>0){
-          setState(s=>({...s,xp:Math.max(s.xp||0,serverState.xp||0)}));
-        }
-        setSyncStatus("ok");
-      }).catch(()=>setSyncStatus("offline"));
       // Show morning check-in once per day before 9am
       const nowH=new Date().getHours();
       const checkinKey=`sk-checkin-${todayISO()}`;
@@ -5577,25 +5704,29 @@ function App(){
 
   useEffect(()=>{ if(ready&&state) saveState(state); },[state,ready]);
 
-  // Auto-pull Watch workouts from server (widget pushes them every ~15min)
-  const pullWorkouts=useCallback(()=>{
-    fetch(WORKOUT_URL).then(r=>r.json()).then(ws=>{
-      if(!Array.isArray(ws)||!ws.length)return;
+  // Pick up anything that happened elsewhere (Watch, Reminders, Siri, Calendar) on open and on return
+  const pull=useCallback(async(manual)=>{
+    if(!cloudOn())return;
+    try{
+      const[inbox,ws]=await Promise.all([api("/api/inbox"),api("/api/workout")]);
       setState(s=>{
-        if(!s)return s;
-        const add=ingestWorkouts(s.tasks||[],ws);
-        if(add.length)setTimeout(()=>showToast(`⌚ ${add.length} workout${add.length>1?"s":""} synced from Watch`),400);
-        return{...s,tasks:add.length?[...s.tasks,...add]:s.tasks,lastWorkoutSync:Date.now(),workouts:ws};
+        const r=applyInbox(s,inbox),w=ingestWorkouts(r.state.tasks,Array.isArray(ws)?ws:[]),n=r.n+w.n;
+        if(n||manual)setTimeout(()=>showToast(n?`${n} update${n>1?"s":""} from your iPhone & Watch`:"Up to date"),300);
+        return{...r.state,tasks:w.list,workouts:ws,lastWorkoutSync:ws.length?Date.now():s.lastWorkoutSync};
       });
-    }).catch(()=>{});
+      _saveBuf.pulled=true;flushLocalSave();
+      // Acknowledge once this phone has saved them; a repeat delivery is ignored via inboxSeen
+      if(inbox.items?.length)setTimeout(()=>{flushLocalSave();api("/api/inbox",{body:{ack:inbox.items.map(i=>i.id)}}).catch(()=>{});},1500);
+      setSyncStatus("ok");
+    }catch(e){setSyncStatus("offline");if(manual)showToast(e.message);}
   },[]);
   useEffect(()=>{
     if(!ready)return;
-    pullWorkouts();
-    const onVis=()=>{if(document.visibilityState==="visible")pullWorkouts();};
+    pull();
+    const onVis=()=>{if(document.visibilityState==="visible")pull();};
     document.addEventListener("visibilitychange",onVis);
     return()=>document.removeEventListener("visibilitychange",onVis);
-  },[ready,pullWorkouts]);
+  },[ready,pull]);
 
   // Milestone XP awards for retention streak
   useEffect(()=>{
@@ -5620,7 +5751,10 @@ function App(){
     return _clearNotifTimers;
   },[state?.tasks, state?.settings?.notifEnabled, state?.settings?.constraints?.bed]);
 
-  const mut=useCallback(fn=>setState(p=>({...p,...fn(p)})),[]);
+  // Remembers which tasks were deleted, so their reminders go too and nothing brings them back
+  const mut=useCallback(fn=>setState(p=>{const n={...p,...fn(p)};
+    if(n.tasks!==p.tasks){const keep=new Set(n.tasks.map(t=>t.id)),gone=p.tasks.filter(t=>!keep.has(t.id)).map(t=>t.id);if(gone.length)n.deletedIds=[...(p.deletedIds||[]),...gone].slice(-300);}
+    return n;}),[]);
   // One-time migration: chores created before repeat modes existed become one-off chores
   // (that's what stops the same chores showing up every day); one ticked today counts as done.
   useEffect(()=>{if(!ready)return;mut(s=>{const cs=s.chores||[];if(!cs.some(c=>!c.repeat))return{};const td=todayISO();
@@ -5631,7 +5765,7 @@ function App(){
     const gained=completing?(XP_CAT[task.category]||15):0;
     const newXp=(s.xp||0)+gained;
     if(completing){const oldLvl=getLevelInfo(s.xp||0).lvl;const newInfo=getLevelInfo(newXp);showXPToast(gained,newInfo.lvl>oldLvl?newInfo:null);}
-    return{tasks:s.tasks.map(t=>t.id===id?{...t,completed:!t.completed,completedAt:!t.completed?Date.now():null}:t),xp:completing?newXp:s.xp||0};
+    return{tasks:s.tasks.map(t=>t.id===id?{...t,completed:!t.completed,completedAt:!t.completed?Date.now():null,...(t.completed?{reopenedAt:Date.now()}:{})}:t),xp:completing?newXp:s.xp||0};
   }),[mut]);
   const upsertTask=useCallback(task=>mut(s=>{const i=s.tasks.findIndex(t=>t.id===task.id);if(i>=0){const tasks=[...s.tasks];tasks[i]={...tasks[i],...task};return{tasks};}return{tasks:[...s.tasks,task]};}),[mut]);
   const deleteTask=useCallback(id=>mut(s=>({tasks:s.tasks.filter(t=>t.id!==id)})),[mut]);
@@ -5665,17 +5799,6 @@ function App(){
   const bulkEditTasks=useCallback(moves=>mut(s=>({tasks:s.tasks.map(t=>{const mv=moves.find(m=>m.task.id===t.id);return mv?{...t,date:mv.toDate}:t;})})),[mut]);
   const upsertPlan=useCallback((plan,newTasks)=>mut(s=>({trainingPlans:[...(s.trainingPlans||[]).filter(p=>p.id!==plan.id),plan],tasks:[...s.tasks,...(newTasks||[])]})),[mut]);
   const deletePlan=useCallback(planId=>mut(s=>({trainingPlans:(s.trainingPlans||[]).filter(p=>p.id!==planId),tasks:s.tasks.filter(t=>!(t.planKey||"").startsWith(`plan_${planId}`))})),[mut]);
-  const applyActions=useCallback(actions=>mut(s=>{
-    let tasks=[...s.tasks];
-    for(const a of actions){
-      if(a.type==="addTask"&&a.task) tasks.push({id:uid(),completed:false,planKey:"",createdAt:Date.now(),...a.task,category:a.task.category||detectCat(a.task.title||"")});
-      else if(a.type==="updateTask"&&a.taskId) tasks=tasks.map(t=>t.id===a.taskId?{...t,...a.changes}:t);
-      else if(a.type==="deleteTask"&&a.taskId) tasks=tasks.filter(t=>t.id!==a.taskId);
-      else if(a.type==="completeTask"&&a.taskId) tasks=tasks.map(t=>t.id===a.taskId?{...t,completed:true,completedAt:Date.now()}:t);
-    }
-    return{tasks};
-  }),[mut]);
-
   if(!ready||!state) return html`<div style=${{
     height:"100vh",display:"grid",placeItems:"center",
     background:"radial-gradient(ellipse 80% 70% at 30% 20%,rgba(245,158,11,0.10),transparent 60%),radial-gradient(ellipse 60% 60% at 80% 80%,rgba(45,212,191,0.09),transparent 60%),#060a0d",
@@ -5704,6 +5827,7 @@ function App(){
     prevViewRef.current=view;
     setView(id);
   },[view]);
+  const openConnections=()=>{navigateTo("settings");setTimeout(()=>document.getElementById("connections")?.scrollIntoView({behavior:"smooth",block:"center"}),350);};
   const goNext=useCallback(()=>{
     const i=NAV_ORDER.indexOf(view);
     if(i<NAV_ORDER.length-1)navigateTo(NAV_ORDER[i+1]);
@@ -5836,10 +5960,11 @@ function App(){
         ${view==="habits"?html`<${HabitsView} habits=${state.habits} habitLogs=${state.habitLogs} onToggleHabit=${toggleHabit} onEditHabit=${h=>setHabitModal(h)} onAddHabit=${()=>setHabitModal({isNew:true})} retentionStartDate=${state?.retentionStartDate||null} onStartRetention=${startRetention} onResetRetention=${resetRetention}
           chores=${state.chores||[]} choreLogs=${state.choreLogs||{}} onToggleChore=${toggleChore}
           onAddChore=${c=>{addChore(c);showToast(c.repeat==="once"?"Chore added":`Chore added · repeats ${c.repeat}`);}} onDeleteChore=${id=>{deleteChore(id);showToast("Deleted");}} onUpdateChore=${updateChore}/>`:""}
-        ${view==="health"?html`<${HealthView} tasks=${state.tasks} healthLogs=${state.healthLogs||{}} onUpsertLog=${upsertHealthLog} foodLogs=${state.foodLogs||{}} settings=${state.settings} onUpsertFoodLog=${upsertFoodLog} onUpdateSettings=${changes=>mut(s=>({settings:{...s.settings,...changes}}))} workouts=${state.workouts||[]} lastWorkoutSync=${state.lastWorkoutSync} onOpenWatchSetup=${()=>setWatchSheet(true)}/>`:""}
-        ${view==="journal"?html`<${JournalView} profile=${state.settings?.profile} weeklyGoals=${state.weeklyGoals||{}} weeklyReviews=${state.weeklyReviews||{}} onSaveGoal=${upsertWeeklyGoal} tasks=${state.tasks} notes=${state.notes||{}} onUpsertNote=${upsertNote} healthLogs=${state.healthLogs||{}} onUpsertLog=${upsertHealthLog} onBulkEditTasks=${bulkEditTasks}/>`:""}
+        ${view==="health"?html`<${HealthView} tasks=${state.tasks} healthLogs=${state.healthLogs||{}} onUpsertLog=${upsertHealthLog} foodLogs=${state.foodLogs||{}} settings=${state.settings} onUpsertFoodLog=${upsertFoodLog} onUpdateSettings=${changes=>mut(s=>({settings:{...s.settings,...changes}}))} workouts=${state.workouts||[]} lastWorkoutSync=${state.lastWorkoutSync} onOpenActivity=${()=>setHealthSheet(true)} onOpenWatchSetup=${()=>setWatchSheet(true)}/>`:""}
+        ${view==="journal"?html`<${JournalView} state=${state} mut=${mut} onPlan=${()=>setPlanOpen(true)} profile=${state.settings?.profile} weeklyGoals=${state.weeklyGoals||{}} weeklyReviews=${state.weeklyReviews||{}} onSaveGoal=${upsertWeeklyGoal} tasks=${state.tasks} notes=${state.notes||{}} onUpsertNote=${upsertNote} healthLogs=${state.healthLogs||{}} onUpsertLog=${upsertHealthLog} onBulkEditTasks=${bulkEditTasks}/>`:""}
         ${view==="body"?html`<${BodyView} bodyMap=${state.healthLogs?.[todayISO()]?.bodyMap||{}} onUpdateBodyMap=${zones=>upsertHealthLog(todayISO(),{bodyMap:{zones}})}/>`:""}
-        ${view==="settings"?html`<${SettingsView} settings=${state.settings} syncStatus=${syncStatus} lastWorkoutSync=${state.lastWorkoutSync} onOpenWatchSetup=${()=>setWatchSheet(true)}
+        ${view==="settings"?html`<${SettingsView} settings=${state.settings} syncStatus=${syncStatus} state=${state} onSync=${()=>pull(true)}
+          onRestore=${c=>{const{savedAt,...rest}=c;setState(s=>({...s,...rest}));}} onOpenWatchSetup=${()=>setWatchSheet(true)}
           trainingPlans=${state.trainingPlans||[]} tasks=${state.tasks}
           onUpsertPlan=${upsertPlan} onDeletePlan=${deletePlan}
           onUpdate=${changes=>mut(s=>({settings:{...s.settings,...changes}}))}
@@ -5888,8 +6013,11 @@ function App(){
       </nav>
     </div>
 
-    ${watchSheet?html`<${WatchSetupSheet} onClose=${()=>setWatchSheet(false)}/>`:""}
-    ${taskModal?html`<${TaskModal} task=${taskModal.task} initialDate=${taskModal.date}
+    ${watchSheet?html`<${WatchSetupSheet} onClose=${()=>setWatchSheet(false)} onOpenSettings=${()=>{setWatchSheet(false);openConnections();}}/>`:""}
+    ${planOpen?html`<${PlanSheet} state=${state} onClose=${()=>setPlanOpen(false)} onApply=${ts=>{mut(s=>({tasks:[...s.tasks,...ts.map(t=>({id:uid(),completed:false,planKey:"",createdAt:Date.now(),...t}))]}));setPlanOpen(false);showToast(`${ts.length} added to your schedule`);}}/>`:""}
+    ${healthSheet?html`<${HealthSheet} log=${state.healthLogs?.[todayISO()]||{}} goals=${state.settings.healthGoals} onClose=${()=>setHealthSheet(false)}
+      onSave=${(h,healthGoals)=>{mut(s=>({healthLogs:{...s.healthLogs,[todayISO()]:mergeHealth(s.healthLogs?.[todayISO()],h)},settings:{...s.settings,healthGoals}}));setHealthSheet(false);showToast("Activity saved");}}/>`:""}
+    ${taskModal?html`<${TaskModal} task=${taskModal.task} initialDate=${taskModal.date} ctx=${planCtx(state)}
       onSave=${t=>{upsertTask(t);setTaskModal(null);showToast(taskModal.task?"Updated":"Added");}}
       onDelete=${id=>{deleteTask(id);setTaskModal(null);showToast("Deleted");}}
       onClose=${()=>setTaskModal(null)}/>`:""}
@@ -5898,10 +6026,7 @@ function App(){
       onDelete=${id=>{deleteHabit(id);setHabitModal(null);showToast("Deleted");}}
       onClose=${()=>setHabitModal(null)}/>`:""}
 
-    <${CoachPanel} isOpen=${coachOpen} onClose=${()=>setCoachOpen(false)}
-      tasks=${state.tasks} habits=${state.habits} habitLogs=${state.habitLogs}
-      settings=${state.settings} onApplyActions=${applyActions}
-      retentionStartDate=${state?.retentionStartDate||null}/>
+    <${CoachPanel} isOpen=${coachOpen} onClose=${()=>setCoachOpen(false)} state=${state} mut=${mut} onOpenSettings=${()=>{setCoachOpen(false);openConnections();}}/>
 
     <${Toast} onReady=${toastReady}/>
     <${XPToast} onReady=${xpToastReady}/>
@@ -5909,7 +6034,7 @@ function App(){
       setReadiness(r);setShowCheckin(false);
       localStorage.setItem(`sk-checkin-${todayISO()}`,JSON.stringify(r));
       if(r.sleep<=2||r.legs==="heavy"){
-        showToast("Recovery mode — Coach has adjusted today's plan");
+        showToast("Noted. Planning will go easy on you today");
       }
     }} onClose=${()=>setShowCheckin(false)}/>`:""}
   </div>`;

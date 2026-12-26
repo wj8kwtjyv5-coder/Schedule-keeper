@@ -11,8 +11,10 @@
 
 import { readFileSync } from "fs";
 import { join } from "path";
+import { guard, appKey } from "../lib/server.js";
 
 export default async function handler(req, res) {
+  if (!guard(req, res)) return;
   if (req.method !== "GET") return res.status(405).end("Method Not Allowed");
 
   let script = null;
@@ -39,16 +41,21 @@ export default async function handler(req, res) {
     return res.status(502).json({ error: "Could not load widget source" });
   }
 
+  // The file carries the owner's address and key, so there is nothing to type in
+  const site = `https://${req.headers["x-forwarded-host"] || req.headers.host}`;
+  script = script.replace('const APP_URL = "";', () => `const APP_URL = ${JSON.stringify(site)};`)
+    .replace('const APP_KEY = "";', () => `const APP_KEY = ${JSON.stringify(appKey())};`);
+
   const file = {
     always_run_in_app: false,
     icon: { color: "orange", glyph: "calendar" },
-    name: "ScheduleKeeper",
+    name: "Feliz Dias",
     script,
     share_sheet_inputs: [],
   };
 
   res.setHeader("Content-Type", "application/octet-stream");
-  res.setHeader("Content-Disposition", 'attachment; filename="ScheduleKeeper.scriptable"');
+  res.setHeader("Content-Disposition", 'attachment; filename="FelizDias.scriptable"');
   res.setHeader("Cache-Control", "no-store");
   return res.status(200).send(JSON.stringify(file));
 }

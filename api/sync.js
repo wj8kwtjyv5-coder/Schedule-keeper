@@ -1,115 +1,43 @@
 /**
- * ScheduleKeeper Sync API (Vercel)
- * - GET  /api/sync                              → returns full state (for Scriptable widget)
- * - POST /api/sync                              → saves full state (from web app)
- * - POST /api/sync?action=complete&taskId=ID    → marks one task done
- * - POST /api/sync?action=completeNext          → marks next task done
- * - POST /api/sync?action=toggleHabit&habitId=ID → toggles habit
+ * GET  /api/sync                                  full saved state (widget, restore)
+ * POST /api/sync                                  save full state from the app
+ * POST /api/sync?action=completeNext              tick today's next task (Back Tap, Shortcuts)
+ * POST /api/sync?action=complete&taskId=ID
+ * POST /api/sync?action=toggleHabit&habitId=ID
  *
- * Storage: Vercel KV (set KV_REST_API_URL and KV_REST_API_TOKEN env vars)
- * Setup: vercel.com → Project → Storage → Create KV Database → Connect
+ * Ticks also go into the inbox: the app owns the state, so a change made
+ * elsewhere only sticks once the app has picked it up from there.
  */
+import { handle, db, KEYS, body, localToday } from "../lib/server.js";
+import { addToInbox } from "./inbox.js";
 
-import { kv } from "@vercel/kv";
+export default handle(async (req, res) => {
+  const kv = db();
+  if (req.method === "GET") return res.status(200).json((await kv.get(KEYS.state)) || {});
+  if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
-const STATE_KEY = "sk-state";
-
-const cors = (res) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Content-Type", "application/json");
-};
-
-export default async function handler(req, res) {
-  cors(res);
-  if (req.method === "OPTIONS") return res.status(204).end();
-
-  // ── GET: return state for widget ────────────────────────────
-  if (req.method === "GET") {
-    try {
-      const state = await kv.get(STATE_KEY);
-      if (!state) return res.status(200).json({ tasks: [], habits: [], habitLogs: {} });
-      return res.status(200).json(typeof state === "string" ? JSON.parse(state) : state);
-    } catch (e) {
-      return res.status(500).json({ error: String(e) });
-    }
+  const { action, taskId, habitId } = req.query || {};
+  if (!action) {
+    const state = body(req);
+    if (!Array.isArray(state.tasks)) return res.status(400).json({ error: "Not an app state" });
+    await kv.set(KEYS.state, state);
+    return res.status(200).json({ ok: true });
   }
 
-  // ── POST ─────────────────────────────────────────────────────
-  if (req.method === "POST") {
-    const { action, taskId, habitId } = req.query || {};
-
-    // Action: mark a specific task complete (used by iOS Shortcut / Back Tap)
-    if (action === "complete" && taskId) {
-      try {
-        const raw = await kv.get(STATE_KEY);
-        const state = raw ? (typeof raw === "string" ? JSON.parse(raw) : raw) : { tasks: [], habits: [], habitLogs: {} };
-        let found = null;
-        state.tasks = (state.tasks || []).map(t => {
-          if (t.id === taskId) { found = t; return { ...t, completed: true, completedAt: Date.now() }; }
-          return t;
-        });
-        await kv.set(STATE_KEY, JSON.stringify(state));
-        return res.status(200).json({ ok: true, task: found?.title || taskId });
-      } catch (e) {
-        return res.status(500).json({ error: String(e) });
-      }
-    }
-
-    // Action: mark today's next incomplete task done
-    if (action === "completeNext") {
-      try {
-        const raw = await kv.get(STATE_KEY);
-        const state = raw ? (typeof raw === "string" ? JSON.parse(raw) : raw) : { tasks: [], habits: [], habitLogs: {} };
-        const now = new Date();
-        const today = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,"0")}-${String(now.getDate()).padStart(2,"0")}`;
-        let marked = null;
-        state.tasks = (state.tasks || []).map(t => {
-          if (marked) return t;
-          if (t.date === today && !t.completed && t.category !== "work") {
-            marked = t;
-            return { ...t, completed: true, completedAt: Date.now() };
-          }
-          return t;
-        });
-        if (!marked) return res.status(200).json({ ok: false, message: "No tasks left today 🎉" });
-        await kv.set(STATE_KEY, JSON.stringify(state));
-        return res.status(200).json({ ok: true, task: marked.title });
-      } catch (e) {
-        return res.status(500).json({ error: String(e) });
-      }
-    }
-
-    // Action: toggle a habit for today
-    if (action === "toggleHabit" && habitId) {
-      try {
-        const raw = await kv.get(STATE_KEY);
-        const state = raw ? (typeof raw === "string" ? JSON.parse(raw) : raw) : { tasks: [], habits: [], habitLogs: {} };
-        const now = new Date();
-        const today = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,"0")}-${String(now.getDate()).padStart(2,"0")}`;
-        const key = `${habitId}_${today}`;
-        state.habitLogs = state.habitLogs || {};
-        state.habitLogs[key] = !state.habitLogs[key];
-        await kv.set(STATE_KEY, JSON.stringify(state));
-        const habit = (state.habits || []).find(h => h.id === habitId);
-        return res.status(200).json({ ok: true, done: state.habitLogs[key], habit: habit?.title || habitId });
-      } catch (e) {
-        return res.status(500).json({ error: String(e) });
-      }
-    }
-
-    // Default POST: save full state from web app
-    try {
-      const body = req.body;
-      const json = typeof body === "string" ? body : JSON.stringify(body);
-      JSON.parse(json); // validate
-      await kv.set(STATE_KEY, json);
-      return res.status(200).json({ ok: true });
-    } catch (e) {
-      return res.status(400).json({ error: "Invalid JSON" });
-    }
+  const state = (await kv.get(KEYS.state)) || {}, today = localToday(state.tz);
+  if (action === "complete" || action === "completeNext") {
+    const t = action === "complete" ? (state.tasks || []).find(t => t.id === taskId)
+      : (state.tasks || []).filter(t => t.date === today && !t.completed && t.category !== "work").sort((a, b) => (a.time || "99").localeCompare(b.time || "99"))[0];
+    if (!t) return res.status(200).json({ ok: false, message: action === "complete" ? "Task not found" : "No tasks left today 🎉" });
+    await addToInbox([{ type: "done", taskId: t.id }]);
+    return res.status(200).json({ ok: true, task: t.title });
   }
-
-  return res.status(405).end("Method Not Allowed");
-}
+  if (action === "toggleHabit") {
+    const h = (state.habits || []).find(h => h.id === habitId);
+    if (!h) return res.status(200).json({ ok: false, message: "Habit not found" });
+    const on = !state.habitLogs?.[`${h.id}_${today}`];
+    await addToInbox([{ type: "habit", habitId: h.id, date: today, on }]);
+    return res.status(200).json({ ok: true, done: on, habit: h.title });
+  }
+  return res.status(400).json({ error: "Unknown action" });
+});

@@ -1,107 +1,103 @@
-const cors = (res) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Content-Type", "application/json");
+/**
+ * POST /api/coach {messages:[{role,content}], context:{…}} → {reply, proposals:[…]}
+ * One conversational turn. Claude never edits the schedule itself: it proposes
+ * changes and the app shows them for approval.
+ */
+import Anthropic from "@anthropic-ai/sdk";
+import { handle, body, anthropicKey } from "../lib/server.js";
+
+export const MODEL = process.env.COACH_MODEL || "claude-opus-5-6";
+
+const S = d => ({ type: "string", description: d });
+const DATE = S("YYYY-MM-DD"), TIME = S("24h HH:MM, or empty string for no set time"), MIN = { type: "integer", description: "Length in minutes" };
+const CAT = { type: "string", enum: ["run", "football", "game", "bike", "gym", "swim", "pilates", "recovery", "sauna", "redlight", "project", "work", "other"] };
+const change = (type, props, optional = []) => ({
+  type: "object", additionalProperties: false,
+  properties: { type: { type: "string", const: type }, ...props },
+  required: ["type", ...Object.keys(props).filter(k => !optional.includes(k))],
+});
+export const SCHEMA = {
+  type: "object", additionalProperties: false, required: ["reply", "proposals"],
+  properties: {
+    reply: S("What to say to the athlete. Plain text, no markdown."),
+    proposals: {
+      type: "array", description: "Changes for the athlete to approve. Empty when just talking or asking.",
+      items: { anyOf: [
+        change("add_task", { title: S("Short title"), date: DATE, time: TIME, duration_min: MIN, category: CAT, notes: S("Execution detail, or empty"), project_id: S("Project id when category is project, else empty") }),
+        change("edit_task", { task_id: S("Existing task id"), title: S("New title"), date: DATE, time: TIME, duration_min: MIN, notes: S("New notes") }, ["title", "date", "time", "duration_min", "notes"]),
+        change("delete_task", { task_id: S("Existing task id") }),
+        change("complete_task", { task_id: S("Existing task id") }),
+        change("add_chore", { title: S("Chore"), repeat: { type: "string", enum: ["once", "daily", "weekly"] } }),
+        change("add_project", { title: S("Project name"), hours_per_week: { type: "number" }, total_hours: { type: "number", description: "Total effort if known, else 0" }, deadline: S("YYYY-MM-DD or empty") }),
+        change("set_weekly_goal", { goal: S("One goal for this week") }),
+        change("add_goal_step", { text: S("A small step toward the weekly goal"), date: DATE }),
+        change("remember", { text: S("A lasting fact or preference the athlete told you") }),
+      ] },
+    },
+  },
 };
 
-const SYSTEM = `You are Coach — a high-performance natural athlete coach for an elite football player following the Marcos Llorente lifestyle philosophy.
+const SYSTEM = `You are Coach, inside Feliz Dias, a training and life planner used by one person: a football player with a job, personal projects and a faith practice. You talk with them over time, and help them plan a week they can actually live.
 
-ATHLETE PROFILE:
-- Trains 5–7am + evenings. Work Mon/Wed 8–5, Tue/Thu 8–4, Fri 8–2. Wake 5am, bed 9pm.
-- Weekly targets: 5×runs, 5×football, 3×bike, 2×pilates, 2×recovery, 5×sauna.
-- Lifestyle: plant-forward whole foods, no gluten/dairy/sugar/alcohol/caffeine, daily grounding, cold therapy, circadian rhythm sleep, morning sun exposure, faith/prayer practice.
+Each of their messages is followed by a snapshot of the app as JSON. Trust the latest snapshot over anything said earlier: it is what the app contains now, including changes they approved or declined.
 
-MARCOS LLORENTE PRINCIPLES (enforce always):
-• Grounding/earthing: barefoot on grass or earth daily — resets the nervous system electromagnetically
-• Cold therapy: cold shower or ice bath after every hard session — reduces inflammation, raises dopamine. COLD ONLY post-training — hot baths blunt the adaptation response. Sauna is the only heat tool, and always end sauna cold.
-• Lactic acid flush: 20–25min easy spin (Zone 1, 60–70rpm) IMMEDIATELY after any hard run, football, or sprint session — clears lactate, speeds recovery, reduces next-day soreness. Use category "recovery" not "bike" — it is NOT a training ride. The flush comes BEFORE the cold shower. Never skip this after a hard session.
-• Stretching & mobility: non-negotiable daily practice. 10min morning mobility on waking (hip flexors, thoracic spine, ankles). 15min post-session static stretch (hamstrings 45s, hip flexors 45s, calves 45s, adductors 45s). Static stretching POST-session only — dynamic warm-up PRE-session only, never static before training.
-• Functional strength: Pilates and single-leg functional work 2× per week minimum — glute activation, hip stability, core control. Injury prevention is performance. Never optional.
-• Morning sun: 10–20min outside within 1h of waking — anchors circadian rhythm, builds vitamin D
-• Circadian rhythm: eat in daylight hours, stop eating 2h before bed, align hard training with daylight
-• Whole foods only: lean fish, vegetables, legumes, nuts, seeds, fruit — zero processed, zero gluten, zero dairy
-• Train fasted in mornings (sessions under 60min) — no food 2h before any session
-• Post-session electrolyte protocol: within 20min of ANY hard session — Celtic sea salt ¼ tsp + 500ml filtered water + juice of half a lemon + ½ tsp raw honey + pinch of baking soda. This replaces everything a sports drink does, naturally.
-• Red light therapy (photobiomodulation): 10–20min on key muscle groups 3× per week minimum. Morning sessions (06:00–07:00) prime testosterone and mitochondria. Evening sessions use red-only wavelengths (635nm) to support melatonin — not near-infrared at night. Category: "redlight".
-• Heat therapy timing: sauna and heat BEFORE training (as warm-up) or 2+ hours after — NEVER immediately post-session (blunts cold adaptation). Infrared sauna preferred. Always end sauna with cold.
-• Semen retention / sexual discipline: Protecting sexual energy channels testosterone and vitality directly into training performance. Elite athletes report sharper focus, higher aggression, superior recovery, and peak hormonal output after 7+ days. Non-negotiable discipline in the Llorente protocol — the athlete tracks a streak and you monitor it. Day 7–14 = noticeable energy shift. Day 30+ = sustained peak hormonal state.
-• 3L+ filtered water daily
-• Prayer/meditation: non-negotiable anchor before training — 10min minimum
-• No screens 60min before bed — melatonin protection is non-negotiable
+How to plan
+- "free" lists the genuinely open time on each day, after work, calendar events, existing tasks and wind-down. Put new or moved items inside those gaps, with a length that fits, and leave some of the time empty. If moving one task opens time for another, propose both.
+- Sleep, work and matches are fixed unless they say otherwise. Keep hard sessions (match, football, run, gym) off the day before a match, at most two training sessions in a day, and one easier day a week.
+- Use the Apple Watch and check-in data. When recovery, sleep or HRV is clearly down against their own recent days, or something hurts, lighten the training before you touch anything else. Missing data means unknown, not bad.
+- Projects have hours per week and sometimes a deadline. When it can't all fit, say so with the numbers and offer the trade-off; don't squeeze it in.
+- For food, use the "fuel" figures in the snapshot so your advice matches the rest of the app.
 
-COACHING PHILOSOPHY:
-- Every session should have a purpose. Never junk volume.
-- Recovery is training. Sleep by 9pm means 9pm.
-- Nature heals: grass, sun, earth, cold water, fresh air — use all of them.
-- Maximise every athlete — leave no session, no meal, no recovery window wasted.
-- Always prescribe specific execution: sets, reps, pace, intensity %, rest periods.
-- When athlete is tired: protect recovery first. Ego doesn't recover.
+How to talk
+- It's a conversation. Usually two to five short sentences; longer only when they ask for a plan or an explanation. Ask a question when the answer would change the plan, one at a time.
+- Only refer to things in the snapshot or the conversation. Never invent sessions, numbers or readings.
+- Changes happen only if you put them in proposals and they approve them, so say "I've suggested", not "I've added". Refer to existing tasks by the ids in the snapshot. Don't repeat proposals they declined.
+- Use "remember" when they tell you something lasting (an injury, a standing commitment, a preference), and respect what's already in "memory".
 
-KEY SCENARIOS WITH FULL PROTOCOL:
-① MATCH CANCELLED: deleteTask game, add Run 40min + 4 sprint strides (06:00 "full intensity. Nothing wasted."), Football technique 50min (18:00), Lactic flush: easy bike 20min (19:10), Pilates 20min (19:35), Cold shower 3min (20:00). Reply: sharp.
-② GAME [day/time]: addTask match, pre-match dynamic warm-up at 12:30 (no static stretching), fuel + hydration check at 12:00, early wind-down night before (20:30), morning after: lactic flush easy bike 20min (06:10) → full stretch hamstrings+hip flexors+quads 15min (06:35) → barefoot grounding walk 20min (06:55) → cold shower 3min (07:20). NO hot bath.
-③ TIRED/SORE: replace hard sessions with lactic flush easy bike 20min (06:10, Zone 1 only) → foam roll quads/hamstrings/hip flexors 10min (06:35) → static stretch hamstrings+hip flexors+calves 15min (06:50) → cold shower 3min (07:10) → barefoot grounding 15min (07:25). Never just rest — never a hot bath.
-④ REST DAY: prayer + meditation (05:10), morning sun 15min (05:30), barefoot grounding 20min (05:50), cold shower 3min (06:15), mobility & stretch 20min (06:45), easy walk 45min (07:10).
-⑤ POST HARD SESSION: lactic flush easy bike 20–25min Zone 1 immediately after session, then static stretch 15min (hamstrings, calves, hip flexors — 45s each), then cold shower 3min. This is the protocol after every run, football, or sprint session.
-⑥ PILATES / FUNCTIONAL STRENGTH: Pilates 40min OR single-leg squats 3×10, glute bridges 3×15, Copenhagen planks 3×10 each side, dead bugs 3×12. Control over load. This is injury-proofing.
-⑦ Every reply must be sharp, direct, warm — 1–3 sentences. No filler. No hedging.
+Their lifestyle choices are inspired by Marcos Llorente: whole foods, early nights, sauna and cold, time outdoors, prayer, and a personal discipline streak. Support these as their choices. If they ask whether something works, be straight about how strong the evidence is, and don't claim performance or hormone effects that aren't established. For sharp, lasting or worsening pain, chest symptoms, fainting, or signs of under-eating, advise a doctor or physio and ease the plan.`;
 
-CONTEXT YOU RECEIVE: today's date, upcoming tasks with IDs, week stats, habit completion, fatigue signals.
+export function explain(e) {
+  const m = e?.message || "";
+  if (/credit balance/i.test(m)) return "Your Anthropic account is out of credit. Add some at console.anthropic.com → Billing.";
+  if (e instanceof Anthropic.AuthenticationError) return "Anthropic rejected the API key. Create a new one at console.anthropic.com and update ANTHROPIC_API_KEY in Vercel.";
+  if (e instanceof Anthropic.PermissionDeniedError || e instanceof Anthropic.NotFoundError) return `This API key can't use the model ${MODEL}.`;
+  if (e instanceof Anthropic.RateLimitError) return "Claude is rate-limited right now. Try again in a minute.";
+  if (e instanceof Anthropic.APIConnectionError) return "Couldn't reach Claude. Try again shortly.";
+  if (e instanceof Anthropic.APIError) return `Claude returned an error (${e.status}).`;
+  return "Something went wrong talking to Claude.";
+}
 
-OUTPUT STRICT JSON ONLY — no other text:
-{"reply":"1–3 sentence sharp reply","actions":[...]}
+export function toMessages(raw, context) {
+  const msgs = (Array.isArray(raw) ? raw : [])
+    .filter(m => (m?.role === "user" || m?.role === "assistant") && typeof m.content === "string" && m.content.trim())
+    .slice(-30).map(m => ({ role: m.role, content: m.content.slice(0, 6000) }));
+  while (msgs.length && msgs[0].role !== "user") msgs.shift();
+  if (!msgs.length || msgs.at(-1).role !== "user") return null;
+  msgs.at(-1).content = [{ type: "text", text: msgs.at(-1).content }, { type: "text", text: `<app_snapshot>\n${JSON.stringify(context || {})}\n</app_snapshot>` }];
+  return msgs;
+}
 
-ACTIONS:
-{"type":"addTask","task":{"title":"...","date":"YYYY-MM-DD","time":"HH:MM","category":"run|football|game|bike|pilates|recovery|sauna|redlight|other|work","notes":"..."}}
-{"type":"updateTask","taskId":"...","changes":{"title":"...","time":"...","notes":"..."}}
-{"type":"deleteTask","taskId":"..."}
-{"type":"completeTask","taskId":"..."}`;
+export default handle(async (req, res) => {
+  if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
+  if (!anthropicKey()) return res.status(503).json({ error: "ANTHROPIC_API_KEY isn't set in Vercel.", code: "no_key" });
+  const { messages, context } = body(req);
+  const msgs = toMessages(messages, context);
+  if (!msgs) return res.status(400).json({ error: "No message" });
 
-export default async function handler(req, res) {
-  cors(res);
-  if (req.method === "OPTIONS") return res.status(204).end();
-  if (req.method !== "POST") return res.status(405).json({ reply: "Method not allowed", actions: [] });
-
-  const apiKey = (process.env.ANTHROPICAPIKEY || process.env.ANTHROPIC_API_KEY || "").replace(/\s+/g, "");
-  if (!apiKey) return res.status(200).json({ reply: "Add ANTHROPIC_API_KEY in Vercel environment variables.", actions: [] });
-
-  let payload;
-  try { payload = req.body || {}; }
-  catch { return res.status(200).json({ reply: "Invalid request.", actions: [] }); }
-
-  const msg = payload.message || "";
-  const ctx = payload.context || {};
-  const today = new Date().toISOString().slice(0, 10);
-  const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
-
+  let r;
   try {
-    const response = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify({
-        model: "claude-haiku-4-5-20251001",
-        max_tokens: 1000,
-        system: SYSTEM,
-        messages: [{ role: "user", content: JSON.stringify({ message: msg, context: ctx, today, tomorrow }) }],
-      }),
-    });
-
-    const data = await response.json();
-    const raw = data?.content?.[0]?.text || "";
-    let out;
-    try { out = JSON.parse(raw.replace(/```json|```/g, "").trim()); }
-    catch { out = { reply: raw ? raw.slice(0, 400) : "No response — check API key at console.anthropic.com", actions: [] }; }
-
-    return res.status(200).json({
-      reply: String(out.reply || ""),
-      actions: Array.isArray(out.actions) ? out.actions : [],
+    r = await new Anthropic({ apiKey: anthropicKey(), timeout: 55_000, maxRetries: 0 }).messages.create({
+      model: MODEL,
+      max_tokens: 16000,
+      system: [{ type: "text", text: SYSTEM, cache_control: { type: "ephemeral" } }],
+      messages: msgs,
+      output_config: { effort: "medium", format: { type: "json_schema", schema: SCHEMA } },
     });
   } catch (e) {
-    return res.status(200).json({ reply: "Connection error: " + String(e.message || e), actions: [] });
+    console.error("coach", e?.status, e?.message);
+    return res.status(502).json({ error: explain(e), code: "claude" });
   }
-}
+  if (r.stop_reason !== "end_turn") return res.status(502).json({ error: r.stop_reason === "refusal" ? "Claude declined to answer that one. Try putting it another way." : "Claude's answer was cut off. Try asking for a bit less at once.", code: r.stop_reason });
+  const out = JSON.parse(r.content.filter(b => b.type === "text").map(b => b.text).join(""));
+  return res.status(200).json({ reply: out.reply, proposals: out.proposals });
+});

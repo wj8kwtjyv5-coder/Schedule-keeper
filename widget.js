@@ -3,12 +3,9 @@
 //  Version 3.0 | Lock Screen + Home Screen + Apple Watch
 // ─────────────────────────────────────────────────────────
 //
-//  SETUP:
-//  1. Install Scriptable from the App Store (free)
-//  2. Paste this entire file into a new Scriptable script
-//  3. Long-press your lock screen → Customise → Add widget → Scriptable
-//  4. Long-press the Scriptable widget → Edit widget
-//  5. Set Parameter to: https://YOUR-VERCEL-APP.vercel.app
+//  SETUP: in the app, More → Connections → "Get the widget".
+//  That download already contains your app's address and private key.
+//  Run it once inside Scriptable and allow Reminders + Calendar.
 //
 //  WIDGET SIZES SUPPORTED:
 //  • Lock screen Circular    → task progress + XP level
@@ -20,7 +17,9 @@
 //  • Watch Inline            → ⚡ 2/5 · Lv3 (slim top-row complication)
 // ─────────────────────────────────────────────────────────
 
-const BASE_URL = (args.widgetParameter || "").replace(/\/$/, "");
+const APP_URL = "";  // filled in by /api/scriptable
+const APP_KEY = "";
+const BASE_URL = (APP_URL || args.widgetParameter || "").replace(/\/$/, "");
 const SYNC_URL = BASE_URL ? `${BASE_URL}/api/sync` : null;
 
 // ── Design tokens ──────────────────────────────────────────
@@ -37,7 +36,7 @@ const C = {
 
 const CAT_EMOJI = {
   run:"🏃", football:"⚽", game:"🏟", bike:"🚴",
-  pilates:"🧘", recovery:"🌿", sauna:"🌡", redlight:"🔴", work:"💼", other:"◈",
+  pilates:"🧘", recovery:"🌿", sauna:"🌡", redlight:"🔴", work:"💼", project:"🛠", other:"◈",
 };
 
 // ── Helpers ─────────────────────────────────────────────────
@@ -60,43 +59,87 @@ async function fetchState() {
   if (!SYNC_URL) return null;
   const req = new Request(SYNC_URL);
   req.method = "GET";
+  req.headers = { "x-app-key": APP_KEY };
   req.timeoutInterval = 8;
   try { return await req.loadJSON(); }
   catch(e) { return null; }
 }
 
-// ── HealthKit workout reader ─────────────────────────────────
-async function fetchWorkoutData() {
-  try {
-    const health = Health.instance();
-    await health.requestAuthorization(
-      ["workoutType","heartRate","activeEnergyBurned","distanceWalkingRunning"],
-      []
-    );
-    const end = new Date();
-    const start = new Date(end.getTime() - 7 * 24 * 60 * 60 * 1000);
-    const workouts = await health.findWorkouts({ start, end });
-    return workouts.map(w => ({
-      type: w.workoutActivityType || "other",
-      duration: Math.round((w.duration || 0) / 60),
-      calories: Math.round(w.totalEnergyBurned || 0),
-      distance: Math.round((w.totalDistance || 0) * 10) / 10,
-      avgHR: w.metadata?.averageHeartRate || null,
-      start: (w.startDate || new Date()).toISOString(),
-      end: (w.endDate || new Date()).toISOString(),
-    }));
-  } catch(e) { return []; }
+// ── Reminders + Calendar sync ────────────────────────────────
+// Two-way with the "Feliz Dias" list in Apple Reminders, which also shows on Apple Watch:
+//  · tasks for the next 7 days become reminders, with an alert at their time
+//  · ticking either side ticks the other
+//  · anything you add to that list (or tell Siri to) becomes a task
+// Calendar events are read so planning can work around them. (Scriptable can't read Health.)
+const LIST = "Feliz Dias", TAG = /\[fd:([^\]]+)\]/;
+const iso = d => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+const hhmm = d => `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+const plusDays = n => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + n); return d; };
+
+async function syncReminders(state) {
+  const items = [], list = await Calendar.findOrCreateForReminders(LIST);
+  const from = iso(plusDays(-7)), to = iso(plusDays(7)), deleted = new Set(state.deletedIds || []);
+  const tasks = new Map((state.tasks || []).map(t => [t.id, t]));
+  const seen = new Set();
+  const due = t => { const [y, m, d] = t.date.split("-").map(Number), [h, n] = (t.time || "00:00").split(":").map(Number); return new Date(y, m - 1, d, h, n); };
+
+  for (const r of await Reminder.all([list])) {
+    const id = (r.notes || "").match(TAG)?.[1];
+    if (!id) {                                                    // added by hand or by Siri
+      if (r.isCompleted) continue;
+      const taskId = `r-${r.identifier}`;
+      items.push({ type: "task", taskId, title: r.title, notes: r.notes || "", date: r.dueDate ? iso(r.dueDate) : "", time: r.dueDate && r.dueDateIncludesTime ? hhmm(r.dueDate) : "" });
+      r.notes = `${r.notes ? r.notes + "\n" : ""}[fd:${taskId}]`; r.save();
+      seen.add(taskId); continue;
+    }
+    const t = tasks.get(id);
+    if (seen.has(id)) { if (!r.isCompleted) r.remove(); continue; }          // two widgets ran at once
+    seen.add(id);
+    if (!t) { if (deleted.has(id)) r.remove(); continue; }
+    if (r.isCompleted && !t.completed) {
+      const at = r.completionDate ? r.completionDate.getTime() : Date.now();
+      if ((t.reopenedAt || 0) > at) { r.isCompleted = false; r.save(); }   // un-ticked in the app since
+      else items.push({ type: "done", taskId: id, at });
+    } else if (!r.isCompleted) {
+      if (!t.completed && t.date < iso(plusDays(0)) && !id.startsWith("r-")) { r.remove(); continue; }  // missed: no overdue nagging
+      let changed = false;
+      if (t.completed) { r.isCompleted = true; changed = true; }
+      if (r.title !== t.title) { r.title = t.title; changed = true; }
+      const when = due(t);
+      if (t.date >= iso(plusDays(0)) && (!r.dueDate || r.dueDate.getTime() !== when.getTime())) { r.dueDate = when; r.dueDateIncludesTime = !!t.time; changed = true; }
+      if (changed) r.save();
+    }
+  }
+  for (const t of tasks.values()) {
+    if (seen.has(t.id) || t.completed || t.category === "work" || !t.date || t.date < iso(plusDays(0)) || t.date > to) continue;
+    const r = new Reminder();
+    r.title = t.title; r.notes = `${t.notes ? t.notes + "\n" : ""}[fd:${t.id}]`; r.calendar = list;
+    r.dueDate = due(t); r.dueDateIncludesTime = !!t.time; r.save();
+  }
+  return items;
 }
 
-async function syncWorkouts(workouts) {
-  if (!BASE_URL || !workouts.length) return;
-  const url = BASE_URL + "/api/workout";
-  const req = new Request(url);
+async function readBusy() {
+  const out = [];
+  for (const e of await CalendarEvent.between(plusDays(0), plusDays(14))) {
+    if (e.isAllDay || e.availability === "free") continue;
+    const same = iso(e.startDate) === iso(e.endDate);
+    out.push({ date: iso(e.startDate), start: hhmm(e.startDate), end: same ? hhmm(e.endDate) : "23:59", title: e.title });
+  }
+  return out;
+}
+
+async function syncPhone(state) {
+  if (!BASE_URL || !APP_KEY || !state || !Array.isArray(state.tasks)) return;
+  const payload = {};
+  try { payload.items = await syncReminders(state); } catch (e) { console.log(`Reminders: ${e}`); }
+  try { payload.busy = await readBusy(); } catch (e) { console.log(`Calendar: ${e}`); }
+  const req = new Request(`${BASE_URL}/api/inbox`);
   req.method = "POST";
-  req.headers = { "Content-Type": "application/json" };
-  req.body = JSON.stringify({ workouts });
+  req.headers = { "Content-Type": "application/json", "x-app-key": APP_KEY };
+  req.body = JSON.stringify(payload);
   req.timeoutInterval = 8;
-  try { await req.loadJSON(); } catch(e) {}
+  await req.loadJSON();
 }
 
 // ── Build today's data from state ───────────────────────────
@@ -463,8 +506,7 @@ function buildMedium(d) {
 // ── Main ─────────────────────────────────────────────────────
 const state = await fetchState();
 
-// Sync Apple Watch workout data to server (non-blocking)
-fetchWorkoutData().then(workouts => syncWorkouts(workouts)).catch(() => {});
+try { await syncPhone(state); } catch (e) { console.log(`Sync: ${e}`); }
 
 // Annotate habits with today's done status
 if (state && state.habits && state.habitLogs) {

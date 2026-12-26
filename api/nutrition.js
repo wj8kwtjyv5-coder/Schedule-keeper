@@ -1,16 +1,10 @@
-const cors = (res) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Content-Type", "application/json");
-};
+import { guard, anthropicKey } from "../lib/server.js";
 
 export default async function handler(req, res) {
-  cors(res);
-  if (req.method === "OPTIONS") return res.status(204).end();
+  if (!guard(req, res)) return;
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
-  const apiKey = (process.env.ANTHROPICAPIKEY || process.env.ANTHROPIC_API_KEY || "").replace(/\s+/g, "");
+  const apiKey = anthropicKey();
   if (!apiKey) return res.status(200).json({ error: "no_key" });
 
   let payload;
