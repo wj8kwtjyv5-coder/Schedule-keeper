@@ -7,6 +7,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { handle, db, KEYS, body, localToday } from "../lib/server.js";
+import { cleanChanges } from "../planner.js";
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/, TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 const str = (v, n = 200) => (typeof v === "string" ? v.trim().slice(0, n) : "");
@@ -16,6 +17,7 @@ export function cleanItem(i) {
   if (i?.type === "done" && str(i.taskId)) return { type: "done", taskId: str(i.taskId), at };
   if (i?.type === "habit" && str(i.habitId) && DATE.test(i.date)) return { type: "habit", habitId: str(i.habitId), date: i.date, on: !!i.on, at };
   if (i?.type === "task" && str(i.title)) return { type: "task", taskId: str(i.taskId) || `x-${randomUUID()}`, title: str(i.title), date: DATE.test(i.date) ? i.date : null, time: TIME.test(i.time) ? i.time : "", notes: str(i.notes, 1000), completed: !!i.completed, at };
+  if (i?.type === "suggest") { const changes = cleanChanges(i.changes); if (changes.length) return { type: "suggest", message: str(i.message, 2000), changes, at }; }
   return null;
 }
 

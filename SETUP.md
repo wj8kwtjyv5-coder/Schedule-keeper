@@ -1,14 +1,15 @@
 # Feliz Dias: setup
 
 The app works on its own: tasks, chores, projects, Plan my week, and activity typed or pasted in.
-The steps below add Claude, backup, Apple Watch data and Apple Reminders.
+Talking to Claude also works straight away: Coach → **Talk to Claude** copies your week into your own Claude app, and you paste its plan back.
+The steps below add backup, Apple Watch data, Apple Reminders and a direct Claude link.
+
+The app never calls a paid AI service, so there are no token charges. An `ANTHROPIC_API_KEY` in Vercel is no longer used and can be deleted.
 
 ## 1. Vercel (once)
-1. **Storage** → add **Upstash Redis** and connect it to this project.
+1. **Storage** → add **Upstash Redis** (choose the Free plan) and connect it to this project.
 2. **Settings → Environment Variables**:
    - `SK_TOKEN`: a long private password (the app can make one: More → Connections → "Make a strong key")
-   - `ANTHROPIC_API_KEY`: from console.anthropic.com, on an account with credit
-   - `COACH_MODEL` (optional): use a different Claude model for Coach
 3. **Redeploy** so the new settings take effect.
 
 ## 2. iPhone
@@ -28,11 +29,14 @@ The Home Screen app keeps its data separately from Safari. Until Connections is 
 
 Websites and Scriptable can't read Apple Health, which is why health data goes through Shortcuts.
 
+## 4. Claude app (free)
+**More → Connections → Connect the Claude app** has the address and key. Claude's Free plan allows one custom connector. Claude can read the planner and send suggestions; they wait in Coach until you approve them.
+
 ## Extras
 - **Tick off the next task**: a shortcut with *Get Contents of URL*, method POST, `https://YOUR-APP/api/sync?action=completeNext&k=YOUR_KEY`. Assign it to Back Tap.
 
 ## Privacy
-Every `/api` address needs the private key and refuses all requests until `SK_TOKEN` is set. The downloaded widget file and the copied addresses contain the key, so don't share them. When you message Coach, your schedule, projects and recent health entries are sent to Anthropic to answer you.
+Every `/api` address needs the private key and refuses all requests until `SK_TOKEN` is set. The downloaded widget file and the copied addresses contain the key, so don't share them. When you talk to Claude about your week, your schedule, projects and recent health entries go to your Claude account.
 
 ## Development
 `npm test` runs the planner, API and widget tests.

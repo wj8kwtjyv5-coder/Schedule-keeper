@@ -201,3 +201,50 @@ export function mergeHealth(log = {}, h, at = Date.now()) {
   if (h.bed && h.wake && (!log.sleep || log.sleep.src === "apple")) out.sleep = { ...(log.sleep || {}), bedtime: h.bed, wakeTime: h.wake, src: "apple" };
   return out;
 }
+
+// ── Changes suggested by Claude (connector or paste) ─────────
+// Text from outside the app: keep only known kinds and fields, with sane types and lengths.
+const CHANGE_FIELDS = {
+  add_task: ["title", "date", "time", "duration_min", "category", "notes", "project_id"], edit_task: ["task_id", "title", "date", "time", "duration_min", "notes"],
+  delete_task: ["task_id"], complete_task: ["task_id"], add_chore: ["title", "repeat"], add_project: ["title", "hours_per_week", "total_hours", "deadline"],
+  set_weekly_goal: ["goal"], add_goal_step: ["text", "date"], log_meal: ["title", "date", "calories", "protein_g", "carbs_g", "fat_g"], remember: ["text"],
+};
+export const CHANGE_TYPES = Object.keys(CHANGE_FIELDS);
+const NUMERIC = { duration_min: 1440, hours_per_week: 100, total_hours: 10000, calories: 10000, protein_g: 1000, carbs_g: 2000, fat_g: 1000 };
+export function cleanChanges(list) {
+  return (Array.isArray(list) ? list : []).slice(0, 40).map(c => {
+    const fields = Object.hasOwn(CHANGE_FIELDS, c?.type) && CHANGE_FIELDS[c.type]; if (!fields) return null;
+    const out = { type: c.type };
+    for (const f of fields) {
+      const v = c[f]; if (v == null) continue;
+      if (NUMERIC[f]) { const n = Number(v); if (Number.isFinite(n) && n >= 0) out[f] = Math.min(n, NUMERIC[f]); }
+      else if (typeof v === "string") out[f] = v.trim().slice(0, f === "notes" ? 1000 : 200);
+    }
+    if (c.type === "add_task") { out.category ||= "other"; out.time ||= ""; }
+    if (c.type === "add_chore" && !["once", "daily", "weekly"].includes(out.repeat)) out.repeat = "once";
+    return out;
+  }).filter(Boolean);
+}
+/** Find {"message","changes"} in a pasted reply, with or without the chat around it. */
+export function parseClaudeReply(text) {
+  const s = String(text || "").replace(/[“”]/g, '"');
+  for (let a = s.indexOf("{"), n = 0; a >= 0 && n < 50; a = s.indexOf("{", a + 1), n++)
+    for (let b = s.lastIndexOf("}"), k = 0; b > a && k < 20; b = s.lastIndexOf("}", b - 1), k++) {
+      try { const o = JSON.parse(s.slice(a, b + 1)), changes = cleanChanges(o.changes); if (changes.length) return { message: typeof o.message === "string" ? o.message.slice(0, 2000) : "", changes }; } catch {}
+    }
+  return null;
+}
+export const COACH_GUIDE = `You are helping one person run their week through their planner, Feliz Dias. They play football, have a job, personal projects and a faith practice. Have a normal back-and-forth conversation and help them plan a week they can actually live.
+
+Planning
+- "free" lists open time per day after work, calendar, existing tasks and wind-down. Put new or moved items inside it, with a length that fits, and leave some empty.
+- Sleep, work and matches are fixed unless they say otherwise. No hard sessions (football, run, gym) the day before a match, at most two training sessions a day, and one easier day a week.
+- If sleep, recovery or HRV is clearly down on their own recent days, or something hurts, lighten training first. Missing data means unknown, not bad.
+- Projects have weekly hours and sometimes a deadline. If it can't all fit, say so with the numbers and offer the trade-off.
+- Use the "fuel" figures for food advice, and respect "memory".
+
+Talking
+- Keep it short unless they ask for detail. Ask one question at a time when the answer would change the plan.
+- Never invent sessions, numbers or readings. Refer to existing tasks by the ids given.
+- They approve every change inside the app, so say you've suggested it, not that it's done. Don't repeat ones they declined.
+- Support their lifestyle choices, and be straight about how strong the evidence is if asked. For sharp, lasting or worsening pain, chest symptoms, fainting or signs of under-eating, advise a doctor or physio.`;
