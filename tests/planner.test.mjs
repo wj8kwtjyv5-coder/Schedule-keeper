@@ -62,3 +62,9 @@ test("health text", () => {
   assert.equal(mergeHealth(mine, { bed: "21:00", wake: "05:00", steps: 5 }).sleep.bedtime, "22:00");
   assert.equal(mergeHealth({}, { bed: "21:00", wake: "05:00" }).sleep.src, "apple");
 });
+
+test("pasted Claude replies", async () => {
+  const { parseClaudeReply } = await import("../planner.js"), j = '{"message":"Easy","changes":[{"type":"add_task","title":"Run","date":"2027-01-05","duration_min":"40"}]}';
+  for (const t of [j, "Sure {see below}\n```json\n" + j + "\n```\nOK {?}", j.replace(/"/g, (_, i) => i % 2 ? "“" : "”")]) assert.deepEqual(parseClaudeReply(t), { message: "Easy", changes: [{ type: "add_task", title: "Run", date: "2027-01-05", duration_min: 40, category: "other", time: "" }] });
+  for (const t of ["", "hello", '{"changes":[{"type":"x"}]}', "{".repeat(500)]) assert.equal(parseClaudeReply(t), null);
+});

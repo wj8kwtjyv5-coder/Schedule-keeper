@@ -90,7 +90,7 @@ input:focus,textarea:focus{outline:none;border-color:rgba(245,158,11,0.5)!import
 import { h, render, Fragment } from 'preact';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'preact/hooks';
 import { html } from 'htm/preact';
-import { DEFAULT_WORK, taskMinutes, conflictsFor, freeSlots, planWeek, projectStats, parseHealthText, mergeHealth, HEALTH_FIELDS, toHHMM } from '/planner.js';
+import { DEFAULT_WORK, taskMinutes, conflictsFor, freeSlots, planWeek, projectStats, parseHealthText, mergeHealth, HEALTH_FIELDS, toHHMM, parseClaudeReply, COACH_GUIDE } from '/planner.js';
 const haptic=p=>{try{navigator.vibrate(p);}catch{}};
 const stagger=(i,base=0)=>({animation:`fadeUp 0.28s var(--ease-out) ${base+i*35}ms both`});
 
@@ -482,7 +482,7 @@ function saveState(state){
   // Debounced backup, only after changes made elsewhere have been picked up
   clearTimeout(_saveBuf.timer);
   _saveBuf.timer=setTimeout(()=>{
-    if(cloudOn()&&_saveBuf.pulled)api("/api/sync",{body:{...state,tz:Intl.DateTimeFormat().resolvedOptions().timeZone,savedAt:Date.now()}}).catch(()=>{});
+    if(cloudOn()&&_saveBuf.pulled)api("/api/sync",{body:{...state,snapshot:coachSnapshot(state),tz:Intl.DateTimeFormat().resolvedOptions().timeZone,savedAt:Date.now()}}).catch(()=>{});
   },1500);
 }
 if(typeof window!=="undefined"){
@@ -1251,17 +1251,18 @@ async function api(path,{body,key=appKey(),timeout=20000}={}){
 }
 // Fold in what happened outside the app: reminders ticked or added, Siri, Health, Calendar
 function applyInbox(s,{items=[],health={},busy}){
-  let{tasks,habitLogs,healthLogs}=s,xp=s.xp||0;const seen=new Set(s.inboxSeen||[]),gone=new Set(s.deletedIds||[]);let n=0;
+  let{tasks,habitLogs,healthLogs}=s,xp=s.xp||0;const seen=new Set(s.inboxSeen||[]),gone=new Set(s.deletedIds||[]);let n=0,sug=0,chat=s.coachChat||[];
   for(const i of items){
     if(seen.has(i.id))continue;seen.add(i.id);
     if(i.type==="done"&&tasks.some(t=>t.id===i.taskId&&!t.completed)){
       tasks=tasks.map(t=>t.id===i.taskId?{...t,completed:true,completedAt:i.at}:t);xp+=XP_CAT[tasks.find(t=>t.id===i.taskId).category]||15;n++;}
+    if(i.type==="suggest"){chat=[...chat,{id:i.id,at:i.at,role:"assistant",from:"claude",content:i.message||"Here's what I'd change.",proposals:i.changes}].slice(-80);sug++;}
     if(i.type==="habit"){habitLogs={...habitLogs,[`${i.habitId}_${i.date}`]:i.on};n++;}
     if(i.type==="task"&&!gone.has(i.taskId)&&!tasks.some(t=>t.id===i.taskId)){
       tasks=[...tasks,{id:i.taskId,title:i.title,date:i.date||todayISO(),time:i.time||"",notes:i.notes||"",category:detectCat(i.title),completed:!!i.completed,planKey:"",createdAt:i.at}];n++;}
   }
   for(const[d,h]of Object.entries(health))if((h.at||0)>(healthLogs?.[d]?.appleSyncedAt||0))healthLogs={...healthLogs,[d]:mergeHealth(healthLogs?.[d],h,h.at)};
-  return{n,state:{...s,tasks,habitLogs,healthLogs,xp,inboxSeen:[...seen].slice(-300),busy:busy?.events||s.busy||[],lastCloudSync:Date.now()}};
+  return{n,sug,state:{...s,tasks,habitLogs,healthLogs,xp,coachChat:chat,inboxSeen:[...seen].slice(-300),busy:busy?.events||s.busy||[],lastCloudSync:Date.now()}};
 }
 
 // ── Planning context ─────────────────────────────────────────
@@ -1270,7 +1271,7 @@ const readinessToday=()=>{try{return JSON.parse(ls.get(`sk-checkin-${todayISO()}
 function recoveryNow(s){const r=readinessToday();if(r&&(r.sleep<=2||r.legs==="heavy"))return 20;return calcRecovery(s.healthLogs?.[todayISO()]);}
 const fmtMins=m=>m>=60?`${Math.floor(m/60)}h${m%60?` ${m%60}m`:""}`:`${m}m`;
 
-// What Claude sees each time you send a message
+// What Claude sees when it reads the planner
 function coachSnapshot(s){
   const now=new Date(),today=todayISO(),ctx=planCtx(s),week=getWeekDates(),w=s.settings?.profile?.weight||75;
   const slim=t=>({id:t.id,title:t.title,date:t.date,time:t.time||null,min:taskMinutes(t),category:t.category,...(t.completed?{done:true}:{}),...(t.notes?{notes:t.notes.slice(0,160)}:{}),...(t.projectId?{project:t.projectId}:{})});
@@ -1299,6 +1300,8 @@ function coachSnapshot(s){
     readiness:readinessToday(),
     fuel:{day:load.tier.label,carbsGrams:Math.round(load.tier.gkg*w),proteinGrams:Math.round(1.8*w)},
     memory:(s.coachNotes||[]).map(n=>n.text),
+    recentSuggestions:(s.coachChat||[]).filter(m=>m.proposals?.length).slice(-5).map(m=>{const say=i=>{const p=m.proposals[i];return`${p.type} ${p.title||p.task_id||p.goal||p.text||""}`.trim();};
+      return m.result?{approved:m.result.applied.map(say),declined:m.result.declined.map(say)}:{waiting:m.proposals.map((_,i)=>say(i))};}),
   };
 }
 
@@ -1320,6 +1323,7 @@ function describeProposal(p,s){
     case"add_project":return p.title?.trim()?{icon:"▦",color:T.accent,text:`Project: ${p.title}`,sub:[p.hours_per_week&&`${p.hours_per_week}h a week`,isDate(p.deadline)&&`by ${p.deadline}`].filter(Boolean).join(" · ")}:null;
     case"set_weekly_goal":return p.goal?.trim()?{icon:"◎",color:T.accent,text:p.goal,sub:"This week's goal"}:null;
     case"add_goal_step":return p.text?.trim()&&isDate(p.date)?{icon:"◎",color:T.accent,text:p.text,sub:`Goal step · ${at(p.date)}`}:null;
+    case"log_meal":return p.title&&isDate(p.date)&&p.calories>0?{icon:"◈",color:T.green,text:p.title,sub:`Meal · ${at(p.date)} · ${Math.round(p.calories)} kcal · ${Math.round(p.protein_g||0)}g protein`}:null;
     case"remember":return p.text?.trim()?{icon:"✎",color:T.teal,text:p.text,sub:"Remember this"}:null;
   }
   return null;
@@ -1336,6 +1340,7 @@ function applyProposals(s,list){
     if(p.type==="add_project")n.projects=[...(n.projects||[]),{id:uid(),title:p.title.trim(),hoursPerWeek:p.hours_per_week||0,totalHours:p.total_hours||0,deadline:isDate(p.deadline)?p.deadline:"",sessionMins:60,prefer:"any",createdAt:Date.now()}];
     if(p.type==="set_weekly_goal")n.weeklyGoals={...n.weeklyGoals,[wk]:{steps:[],createdAt:Date.now(),...n.weeklyGoals?.[wk],goal:p.goal.trim()}};
     if(p.type==="add_goal_step"){const k=getWeekDates(parseDate(p.date))[0],g=n.weeklyGoals?.[k]||{steps:[],goal:""};n.weeklyGoals={...n.weeklyGoals,[k]:{...g,steps:[...(g.steps||[]),{id:uid(),text:p.text.trim(),date:p.date,done:false}]}};}
+    if(p.type==="log_meal")n.foodLogs={...n.foodLogs,[p.date]:{...n.foodLogs?.[p.date],meals:[...(n.foodLogs?.[p.date]?.meals||[]),{id:uid(),name:p.title,cal:Math.round(p.calories),protein:Math.round(p.protein_g||0),carbs:Math.round(p.carbs_g||0),fat:Math.round(p.fat_g||0)}]}};
     if(p.type==="remember")n.coachNotes=[...(n.coachNotes||[]),{id:uid(),text:p.text.trim(),at:Date.now()}].slice(-40);
   }
   return n;
@@ -1346,8 +1351,20 @@ const fromLocal=a=>a.type==="addTask"?{type:"add_task",title:a.task.title,date:a
   :a.type==="deleteTask"?{type:"delete_task",task_id:a.taskId}:a.type==="completeTask"?{type:"complete_task",task_id:a.taskId}:null;
 
 // ── CoachPanel ────────────────────────────────────────────────
-const COACH_HELLO="Hey, Coach here. Tell me what's going on: how you're feeling, what's changed, or what you're trying to get done. I can see your schedule, projects and health data, and I'll suggest changes for you to approve.";
-const COACH_QUICK=["Plan the rest of my week","I feel tired today","What should I do next?","How is my week going?","My match got cancelled","Find time for my project"];
+const COACH_HELLO="Tap Talk to Claude for a real conversation about your week. It uses your own Claude app, so it costs nothing extra. I can also answer quick things right here. You approve every change.";
+// Everything Claude needs for a chat with no setup: the guide, the planner, and how to send changes back
+const claudeBrief=(s,q)=>`${COACH_GUIDE}
+
+You can't edit the planner directly. When we agree on changes, finish with one code block of JSON that I can copy back into the app, and nothing else in the block:
+{"message":"why, in a sentence","changes":[{"type":"add_task","title":"Easy run","date":"YYYY-MM-DD","time":"HH:MM","duration_min":40,"category":"run"}]}
+Kinds of change: add_task (title, date, time, duration_min, category, notes, project_id), edit_task (task_id plus what changes), delete_task (task_id), complete_task (task_id), add_chore (title, repeat: once|daily|weekly), add_project (title, hours_per_week, deadline), set_weekly_goal (goal), add_goal_step (text, date), log_meal (title, date, calories, protein_g, carbs_g, fat_g), remember (text).
+Categories: ${Object.keys(CATS).join(", ")}.
+
+My planner right now:
+${JSON.stringify(coachSnapshot(s))}
+
+${q||"Start by telling me in a few sentences how my week looks, then ask what I need."}`;
+const COACH_QUICK=["Plan the rest of my week","I feel tired today","What should I do next?","How is my week going?","My match got cancelled"];
 function ProposalCard({msg,state,onApply,onDismiss}){
   const rows=(msg.proposals||[]).map((p,i)=>({p,i,d:msg.result?null:describeProposal(p,state)})).filter(r=>r.d);
   const[off,setOff]=useState({});
@@ -1368,13 +1385,13 @@ function ProposalCard({msg,state,onApply,onDismiss}){
 function CoachPanel({isOpen,onClose,state,mut,onOpenSettings}){
   const{tasks,habits,habitLogs,settings,retentionStartDate}=state;
   const chat=state.coachChat||[];
-  const[input,setInput]=useState("");const[busy,setBusy]=useState(false);const[showNotes,setShowNotes]=useState(false);
+  const[input,setInput]=useState("");const[handoff,setHandoff]=useState(false);const[showNotes,setShowNotes]=useState(false);
   const bodyRef=useRef(null),inputRef=useRef(null),sheetDrag=useSheetDrag(onClose,bodyRef),stateRef=useRef(state);stateRef.current=state;
-  useEffect(()=>{if(bodyRef.current)bodyRef.current.scrollTop=bodyRef.current.scrollHeight;},[chat.length,busy,isOpen]);
+  useEffect(()=>{if(bodyRef.current)bodyRef.current.scrollTop=bodyRef.current.scrollHeight;},[chat.length,handoff,isOpen]);
   const push=m=>mut(s=>({coachChat:[...(s.coachChat||[]),{id:uid(),at:Date.now(),...m}].slice(-80)}));
   const settle=(m,idx)=>mut(s=>{const n=applyProposals(s,idx.map(i=>m.proposals[i]));
     return{...n,coachChat:n.coachChat.map(x=>x.id===m.id?{...x,result:{applied:idx,declined:m.proposals.map((_,i)=>i).filter(i=>!idx.includes(i))}}:x)};});
-  // What the built-in replies need when Claude isn't connected
+  // What the built-in replies need
   const localCtx=()=>{
     const now=new Date(),todayStr=todayISO(),weekDates=getWeekDates(),ago=n=>isoDate(addDays(now,n));
     const upcoming=tasks.filter(t=>t.date>=todayStr).sort((a,b)=>(`${a.date}${a.time||""}`).localeCompare(`${b.date}${b.time||""}`)).slice(0,60).map(t=>({id:t.id,title:t.title,date:t.date,time:t.time||null,category:t.category,completed:t.completed,notes:t.notes||""}));
@@ -1386,23 +1403,21 @@ function CoachPanel({isOpen,onClose,state,mut,onOpenSettings}){
       missedTasks:tasks.filter(t=>t.date<todayStr&&t.date>=ago(-3)&&!t.completed&&t.category!=="work").map(t=>({id:t.id,title:t.title,date:t.date,category:t.category})),
       weekHardLoad:tasks.filter(t=>weekDates.includes(t.date)&&["run","football","bike","game"].includes(t.category)&&t.completed).length,readiness:readinessToday(),retentionDays:retentionDays(retentionStartDate||null)};
   };
-  const history=()=>chat.filter(m=>!m.error).slice(-24).map(m=>{
-    if(!m.proposals?.length)return{role:m.role,content:m.content};
-    const say=i=>{const{type,...r}=m.proposals[i];return`${type} ${r.title||r.task_id||r.goal||r.text||""}`.trim();},all=m.proposals.map((_,i)=>i);
-    return{role:m.role,content:`${m.content}\n[${m.result?`They applied: ${m.result.applied.map(say).join("; ")||"nothing"}. Declined: ${m.result.declined.map(say).join("; ")||"nothing"}`:`Suggested, no answer yet: ${all.map(say).join("; ")}`}]`};});
-  const send=async text=>{
-    const t=text.trim();if(!t||busy)return;
-    const msgs=[...history(),{role:"user",content:t}];
-    setInput("");setBusy(true);push({role:"user",content:t});
-    try{
-      if(!appKey())throw Object.assign(new Error("Claude isn't connected yet."),{code:"no_key_here"});
-      const r=await api("/api/coach",{body:{messages:msgs,context:coachSnapshot(stateRef.current)},timeout:62000});
-      push({role:"assistant",content:r.reply,proposals:r.proposals||[]});
-    }catch(e){
-      const l=localCoach(t,localCtx());
-      if(l.handled)push({role:"assistant",content:l.reply,local:true,note:`Built-in answer. ${e.message}`,proposals:(l.actions||[]).map(fromLocal).filter(Boolean)});
-      else push({role:"assistant",content:e.message,error:true,setup:["no_key_here","no_app_key","bad_app_key","no_key","claude"].includes(e.code)});
-    }finally{setBusy(false);}
+  const askClaude=async q=>{
+    try{await navigator.clipboard.writeText(claudeBrief(stateRef.current,q));setHandoff(true);}catch{showToast("Your phone didn't allow the copy. Try again");}
+  };
+  const pasteBack=async()=>{
+    let t="";try{t=await navigator.clipboard.readText();}catch{showToast("Your phone didn't allow the paste");return;}
+    const r=parseClaudeReply(t);
+    if(!r){showToast("No plan found. Copy Claude's code block first");return;}
+    push({role:"assistant",from:"claude",content:r.message||"Here's the plan from Claude.",proposals:r.changes});setHandoff(false);
+  };
+  const send=text=>{
+    const t=text.trim();if(!t)return;
+    setInput("");push({role:"user",content:t});
+    const l=localCoach(t,localCtx());
+    if(l.handled)push({role:"assistant",content:l.reply+(l.actions?.length?"\n\nNothing moves until you tap Apply.":""),proposals:(l.actions||[]).map(fromLocal).filter(Boolean)});
+    else push({role:"assistant",content:"That one needs a proper conversation. Claude can take it from here, with your week included.",ask:t});
   };
   if(!isOpen)return null;
   const notes=state.coachNotes||[];
@@ -1415,7 +1430,7 @@ function CoachPanel({isOpen,onClose,state,mut,onOpenSettings}){
       style=${{background:"rgba(6,10,13,0.98)",borderRadius:"22px 22px 0 0",border:"1px solid rgba(245,158,11,0.18)",display:"flex",flexDirection:"column",height:"90dvh",width:"100%",maxWidth:640,margin:"0 auto",paddingBottom:"env(safe-area-inset-bottom)",boxShadow:"0 -24px 80px rgba(0,0,0,0.8)"}} onClick=${e=>e.stopPropagation()}>
       <div style=${{width:32,height:3,background:"rgba(255,255,255,0.15)",borderRadius:99,margin:"8px auto 0",flexShrink:0}}/>
       <div style=${{display:"flex",alignItems:"center",gap:8,padding:"12px 16px 10px",borderBottom:"1px solid rgba(255,255,255,0.06)",flexShrink:0}}>
-        <div style=${{flex:1}}><div style=${{fontWeight:900,fontSize:16,color:T.text}}>Coach</div><div style=${{fontSize:11,fontWeight:700,color:T.muted}}>${busy?"Thinking about your week…":appKey()?"Powered by Claude":"Built-in answers only"}</div></div>
+        <div style=${{flex:1}}><div style=${{fontWeight:900,fontSize:16,color:T.text}}>Coach</div><div style=${{fontSize:11,fontWeight:700,color:T.muted}}>Free: quick answers here, conversations in Claude</div></div>
         <button aria-label="What Coach remembers" onClick=${()=>setShowNotes(v=>!v)} style=${{...icon,width:"auto",padding:"0 11px",fontSize:11.5,fontWeight:700,color:showNotes?T.accent:T.muted}}>Memory ${notes.length||""}</button>
         <button aria-label="Close coach" onClick=${onClose} style=${icon}>✕</button>
       </div>
@@ -1428,17 +1443,24 @@ function CoachPanel({isOpen,onClose,state,mut,onOpenSettings}){
         ${bubble({id:"hello",role:"assistant",content:COACH_HELLO})}
         ${chat.map(m=>bubble(m,html`
           ${m.proposals?.length?html`<${ProposalCard} msg=${m} state=${state} onApply=${idx=>{settle(m,idx);showToast(`${idx.length} change${idx.length>1?"s":""} made`);}} onDismiss=${()=>settle(m,[])}/>`:""}
-          ${m.note?html`<div style=${{fontSize:11,color:T.muted,marginTop:6}}>${m.note}</div>`:""}
-          ${m.setup?html`<${Btn} onClick=${onOpenSettings} variant="accent" style=${{fontSize:12,padding:"8px 12px",marginTop:10}}>Open Connections<//>`:""}`))}
-        ${busy?html`<div role="status" aria-label="Coach is thinking" style=${{alignSelf:"flex-start",width:180,padding:"12px 16px",borderRadius:"16px 16px 16px 4px",background:"rgba(255,255,255,0.03)",border:"1px solid rgba(255,255,255,0.07)"}}><div className="sk-skeleton" style=${{height:10,width:"90%",marginBottom:8}}/><div className="sk-skeleton" style=${{height:10,width:"60%"}}/></div>`:""}
+          ${m.ask?html`<${Btn} onClick=${()=>askClaude(m.ask)} variant="accent" style=${{fontSize:12,padding:"8px 12px",marginTop:10}}>Ask Claude<//>`:""}`))}
+        ${handoff?html`<div style=${{...S.card,padding:"14px 16px",border:`1px solid ${T.accentBorder}`}}>
+          <div style=${{fontSize:14,fontWeight:800,color:T.text,marginBottom:6}}>Your week is copied</div>
+          <div style=${{fontSize:12.5,color:T.textSoft,lineHeight:1.6}}>1. Open Claude, paste and send.<br/>2. Talk it through as long as you like.<br/>3. When you're happy, copy the code block Claude gives you and come back here.</div>
+          <div style=${{display:"flex",gap:8,marginTop:12}}>
+            <a href="https://claude.ai/new" target="_blank" rel="noopener" style=${{flex:1,textAlign:"center",padding:"10px 8px",borderRadius:12,fontSize:12.5,fontWeight:800,textDecoration:"none",background:T.accentGlow,border:`1px solid ${T.accentBorder}`,color:T.accent}}>Open Claude</a>
+            <${Btn} onClick=${pasteBack} variant="ghost" style=${{flex:1,fontSize:12.5,padding:"10px 8px"}}>Paste the plan<//></div>
+          <button onClick=${onOpenSettings} style=${{background:"none",border:"none",padding:"12px 0 0",color:T.muted,fontSize:11.5,fontFamily:"inherit",cursor:"pointer",textDecoration:"underline"}}>Skip the copying: connect Claude once</button>
+        </div>`:""}
       </div>
       <div style=${{display:"flex",gap:7,padding:"8px 16px",overflowX:"auto",flexShrink:0,borderTop:"1px solid rgba(255,255,255,0.06)",scrollbarWidth:"none"}}>
-        ${COACH_QUICK.map(q=>html`<button key=${q} disabled=${busy} onClick=${()=>send(q)} style=${{flexShrink:0,padding:"7px 12px",borderRadius:99,fontSize:11.5,fontWeight:700,fontFamily:"inherit",cursor:"pointer",whiteSpace:"nowrap",border:"1px solid rgba(245,158,11,0.22)",background:"rgba(245,158,11,0.07)",color:T.accent}}>${q}</button>`)}
+        <button onClick=${()=>askClaude()} style=${{flexShrink:0,padding:"7px 14px",borderRadius:99,fontSize:11.5,fontWeight:800,fontFamily:"inherit",cursor:"pointer",whiteSpace:"nowrap",border:"none",background:T.accent,color:"#111"}}>Talk to Claude</button>
+        ${COACH_QUICK.map(q=>html`<button key=${q} onClick=${()=>send(q)} style=${{flexShrink:0,padding:"7px 12px",borderRadius:99,fontSize:11.5,fontWeight:700,fontFamily:"inherit",cursor:"pointer",whiteSpace:"nowrap",border:"1px solid rgba(245,158,11,0.22)",background:"rgba(245,158,11,0.07)",color:T.accent}}>${q}</button>`)}
       </div>
       <div style=${{display:"flex",gap:8,padding:"8px 16px 14px",flexShrink:0}}>
-        <textarea ref=${inputRef} value=${input} onInput=${e=>setInput(e.target.value)} onKeyDown=${e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send(input);}}} placeholder="Ask Coach anything…" rows=${1}
+        <textarea ref=${inputRef} value=${input} onInput=${e=>setInput(e.target.value)} onKeyDown=${e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send(input);}}} placeholder="Ask or tell Coach…" rows=${1}
           style=${{flex:1,minWidth:0,padding:"10px 12px",borderRadius:14,border:"1px solid rgba(255,255,255,0.08)",background:"rgba(255,255,255,0.04)",color:T.text,fontSize:16,fontFamily:"inherit",outline:"none",resize:"none",minHeight:46,lineHeight:1.4,maxHeight:120}}/>
-        <${Btn} onClick=${()=>send(input)} disabled=${!input.trim()||busy} variant="primary" style=${{height:46,padding:"0 18px"}}>Send<//>
+        <${Btn} onClick=${()=>send(input)} disabled=${!input.trim()} variant="primary" style=${{height:46,padding:"0 18px"}}>Send<//>
       </div>
     </div>
   </div>`;
@@ -3717,7 +3739,7 @@ function SettingsView({settings,onUpdate,onExport,onReset,syncStatus,trainingPla
       <${Btn} onClick=${onReset} variant="danger">Reset all data<//>
     </div>
     <div style=${{marginTop:24,fontSize:12,color:T.muted,fontWeight:700,textAlign:"center"}}>
-      Feliz Dias v2 · Powered by Claude AI
+      Feliz Dias v2
     </div>
   </div>`;
 }
@@ -3903,7 +3925,7 @@ function ConnectionsCard({state,onSync,onRestore,onSetup}){
     <span style=${{width:16,color:ok?T.green:T.amber,fontWeight:900}}>${ok?"✓":"!"}</span><div style=${{flex:1}}><div style=${{fontSize:13,fontWeight:700,color:T.text}}>${label}</div><div style=${{fontSize:11.5,color:T.muted,lineHeight:1.45}}>${detail}</div></div></div>`;
   return html`<div id="connections" style=${{...S.card,marginBottom:10}}>
     <div style=${{...S.section,marginBottom:8}}>Connections</div>
-    ${!st?html`<div style=${{fontSize:12,color:T.muted,lineHeight:1.6,marginBottom:12}}>Turns on Claude, backup, Watch data and Reminders. A private key keeps your data yours, because the app's web address is public.<br/><b style=${{color:T.textSoft}}>1.</b> In Vercel → Settings → Environment Variables, add <b style=${{color:T.textSoft}}>SK_TOKEN</b> with a long password.<br/><b style=${{color:T.textSoft}}>2.</b> Redeploy.<br/><b style=${{color:T.textSoft}}>3.</b> Enter the same password here.</div>`:""}
+    ${!st?html`<div style=${{fontSize:12,color:T.muted,lineHeight:1.6,marginBottom:12}}>Optional and free. Turns on backup, Watch data, Reminders and the direct Claude link. A private key keeps your data yours, because the app's web address is public.<br/><b style=${{color:T.textSoft}}>1.</b> In Vercel → Settings → Environment Variables, add <b style=${{color:T.textSoft}}>SK_TOKEN</b> with a long password.<br/><b style=${{color:T.textSoft}}>2.</b> Redeploy.<br/><b style=${{color:T.textSoft}}>3.</b> Enter the same password here.</div>`:""}
     <div style=${{display:"flex",gap:8,marginBottom:8}}><input type="password" autocomplete="off" aria-label="App key" style=${{...S.input,flex:1,minWidth:0}} value=${key} onInput=${e=>setKey(e.target.value)} placeholder="App key"/>
       <${Btn} onClick=${connect} disabled=${busy||!key.trim()} variant="primary" style=${{fontSize:12,padding:"8px 14px"}}>${busy?"Checking…":"Connect"}<//></div>
     ${!appKey()&&!key?html`<button onClick=${()=>{const k=[...crypto.getRandomValues(new Uint8Array(18))].map(b=>b.toString(36).padStart(2,"0")).join("").slice(0,28);setKey(k);navigator.clipboard?.writeText(k).then(()=>showToast("Key copied. Paste it into Vercel")).catch(()=>{});}} style=${{background:"none",border:"none",padding:0,marginBottom:8,color:T.accent,fontSize:11.5,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>Make a strong key and copy it</button>`:""}
@@ -3912,8 +3934,12 @@ function ConnectionsCard({state,onSync,onRestore,onSetup}){
       <div style=${{fontSize:12.5,color:T.textSoft,lineHeight:1.5,marginBottom:10}}>There's a cloud copy from <b>${new Date(choice.savedAt).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})}</b> with ${choice.tasks.length} tasks. This phone has ${state.tasks.length}. Which one do you want to keep?</div>
       <div style=${{display:"flex",gap:8}}><${Btn} onClick=${()=>{onRestore(choice);turnOn();}} variant="primary" style=${{flex:1,fontSize:12,padding:"9px 6px"}}>Cloud copy<//><${Btn} onClick=${turnOn} variant="ghost" style=${{flex:1,fontSize:12,padding:"9px 6px"}}>This phone<//></div></div>`:""}
     ${st?html`
-      ${row("Claude",st.coach,st.coach?"Coach can talk, plan and adapt.":st.coachError)}
       ${row("Backup & sync",st.storage&&cloudOn(),!st.storage?`${st.storageError}. Add Redis there, connect it to this project, then redeploy.`:cloudOn()?(state.lastCloudSync?`Synced ${new Date(state.lastCloudSync).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})}`:"On"):"Tap Connect to switch it on.")}
+      ${st.storage&&cloudOn()?html`<details style=${{padding:"10px 0",borderTop:`1px solid ${T.border}`}}><summary style=${{fontSize:13,fontWeight:700,color:T.accent,cursor:"pointer"}}>Connect the Claude app (free)</summary>
+        <div style=${{fontSize:12,color:T.textSoft,lineHeight:1.6,marginTop:8}}>Then just talk to Claude in its own app: “plan my week around my match”. It reads your planner and its suggestions land in Coach for you to approve. Works on Claude's Free plan, which allows one connector.<br/>
+          <b>1.</b> In a browser, open <a href="https://claude.ai/customize/connectors" target="_blank" rel="noopener" style=${{color:T.accent}}>claude.ai/customize/connectors</a>, then <b>+ Add → Add custom connector</b>.<br/><b>2.</b> Paste this address:<${CopyBox} text=${`${location.origin}/api/mcp`}/>
+          <b>3.</b> For sign-in choose <b>API key</b>, sent as <b>x-api-key</b>, and paste your app key:<${CopyBox} text=${appKey()} label="your key"/>
+          <b>4.</b> In a chat, tap <b>+ → Connectors</b> and switch on Feliz Dias.</div></details>`:""}
       <div style=${{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}><${Btn} onClick=${onSetup} variant="accent" style=${{fontSize:12,padding:"9px 14px"}}>Set up iPhone & Watch<//>${cloudOn()?html`<${Btn} onClick=${onSync} variant="ghost" style=${{fontSize:12,padding:"9px 14px"}}>Sync now<//>`:""}</div>`:""}
   </div>`;
 }
@@ -4041,7 +4067,7 @@ function ingestWorkouts(tasks,workouts){
     const notes=[w.duration&&`${Math.round(w.duration)}min`,w.calories&&`${Math.round(w.calories)} kcal`,
       w.avgHR&&`${Math.round(w.avgHR)}bpm avg`,w.distance&&`${(+w.distance).toFixed(1)}km`].filter(Boolean);
     const mins=at.getHours()*60+at.getMinutes();n++;seen.add(w.start);
-    const planned=list.filter(t=>t.date===date&&t.category===cat&&!t.hkStart&&!t.fromAppleHealth)
+    const planned=list.filter(t=>t.date===date&&t.category===cat&&!t.hkStart&&!t.fromAppleHealth&&(!t.time||Math.abs(hhmmToMins(t.time)-mins)<=360))
       .sort((a,b)=>Math.abs((hhmmToMins(a.time)??mins)-mins)-Math.abs((hhmmToMins(b.time)??mins)-mins))[0];
     if(planned){list=list.map(t=>t.id!==planned.id?t:{...t,completed:true,completedAt:t.completedAt||Date.parse(w.end||w.start),hkStart:w.start,duration:w.duration||t.duration,
       notes:[t.notes,notes.length?`⌚ ${notes.join(" · ")}`:""].filter(Boolean).join("\n")});continue;}
@@ -4858,11 +4884,8 @@ function NutritionView({foodLogs,macroTargets,onUpsertFoodLog,tasks,settings,onU
   const [showForm,setShowForm]=useState(false);
   const [form,setForm]=useState({name:"",cal:"",protein:"",carbs:"",fat:""});
   const [foodText,setFoodText]=useState("");
-  const [imgData,setImgData]=useState(null);
-  const [analyzing,setAnalyzing]=useState(false);
   const [aiSource,setAiSource]=useState(false);
   const [manualMode,setManualMode]=useState(false);
-  const fileRef=useRef(null);
 
   const meals=(foodLogs[date]?.meals)||[];
   const totals=meals.reduce((a,m)=>({
@@ -4882,57 +4905,14 @@ function NutritionView({foodLogs,macroTargets,onUpsertFoodLog,tasks,settings,onU
 
   const resetNutritionForm=()=>{
     setForm({name:"",cal:"",protein:"",carbs:"",fat:""});
-    setFoodText("");setImgData(null);setAnalyzing(false);setAiSource(false);setManualMode(false);
+    setFoodText("");setAiSource(false);setManualMode(false);
     setShowForm(false);
   };
 
-  const handleImagePick=e=>{
-    const file=e.target.files?.[0]; if(!file)return;
-    const reader=new FileReader();
-    reader.onload=ev=>{
-      const dataUrl=ev.target.result;
-      const[header,b64]=dataUrl.split(",");
-      const mime=(header.match(/:(.*?);/)||[])[1]||"image/jpeg";
-      if(file.size>800000){
-        const img=new Image();
-        img.onload=()=>{
-          const canvas=document.createElement("canvas");
-          const scale=Math.min(1,Math.sqrt(800000/file.size));
-          canvas.width=Math.round(img.width*scale); canvas.height=Math.round(img.height*scale);
-          canvas.getContext("2d").drawImage(img,0,0,canvas.width,canvas.height);
-          const resized=canvas.toDataURL(mime,0.85);
-          const[,rb64]=resized.split(",");
-          setImgData({base64:rb64,mimeType:mime,preview:resized});
-        };
-        img.src=dataUrl;
-      }else{
-        setImgData({base64:b64,mimeType:mime,preview:dataUrl});
-      }
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const analyseFood=async()=>{
-    if(!foodText.trim()&&!imgData)return;
-    setAnalyzing(true);
-    try{
-      const body=imgData?{imageBase64:imgData.base64,mimeType:imgData.mimeType}:{foodText:foodText.trim()};
-      const res=await fetch("/api/nutrition",{method:"POST",headers:{"Content-Type":"application/json","x-app-key":appKey()},body:JSON.stringify(body)});
-      if(!res.ok)throw new Error(`HTTP ${res.status}`);
-      const data=await res.json();
-      if(data.error){
-        const est=estimateMacros(foodText);
-        if(est){setForm({name:foodText.trim(),cal:String(est.cal),protein:String(est.protein),carbs:String(est.carbs),fat:String(est.fat)});setAiSource(true);showToast("Offline estimate used");}
-        else{showToast("AI unavailable — enter macros manually");setManualMode(true);}
-        return;
-      }
-      setForm({name:data.name,cal:String(data.cal),protein:String(data.protein),carbs:String(data.carbs),fat:String(data.fat)});
-      setAiSource(true);
-    }catch{
-      const est=estimateMacros(foodText);
-      if(est){setForm({name:foodText.trim(),cal:String(est.cal),protein:String(est.protein),carbs:String(est.carbs),fat:String(est.fat)});setAiSource(true);showToast("Offline estimate used");}
-      else{showToast("AI unavailable — enter macros manually");setManualMode(true);}
-    }finally{setAnalyzing(false);}
+  const analyseFood=()=>{
+    const est=estimateMacros(foodText);
+    if(est){setForm({name:foodText.trim(),cal:String(est.cal),protein:String(est.protein),carbs:String(est.carbs),fat:String(est.fat)});setAiSource(true);}
+    else{showToast("I don't know that food. Enter it yourself, or ask Claude");setManualMode(true);}
   };
 
   const addMeal=()=>{
@@ -5055,32 +5035,13 @@ function NutritionView({foodLogs,macroTargets,onUpsertFoodLog,tasks,settings,onU
             placeholder="What did you eat? e.g. sweet potatoes and half a chicken" autoFocus/>
         </div>
 
-        ${imgData?html`
-          <div style=${{marginBottom:10,position:"relative",display:"inline-block"}}>
-            <img src=${imgData.preview} style=${{width:80,height:80,objectFit:"cover",borderRadius:10,border:`1px solid ${T.border}`}}/>
-            <button onClick=${()=>setImgData(null)} style=${{
-              position:"absolute",top:-6,right:-6,width:20,height:20,borderRadius:"50%",
-              background:"rgba(0,0,0,0.8)",border:`1px solid ${T.border}`,
-              color:"#fff",cursor:"pointer",fontSize:11,fontFamily:"inherit",
-              display:"grid",placeItems:"center",
-            }}>×</button>
-          </div>`:null}
-
-        <input ref=${fileRef} type="file" accept="image/*" capture="environment"
-          style=${{display:"none"}} onChange=${handleImagePick}/>
-
         <div style=${{display:"flex",gap:8,marginBottom:12}}>
-          <button onClick=${()=>fileRef.current?.click()} style=${{
-            flex:1,padding:"10px 0",borderRadius:12,border:`1px solid ${T.border}`,
-            background:"rgba(255,255,255,0.04)",color:T.muted,cursor:"pointer",
-            fontSize:12,fontWeight:700,fontFamily:"inherit",
-          }}>📷 Photo</button>
-          <button onClick=${analyseFood} disabled=${analyzing||(!foodText.trim()&&!imgData)} style=${{
+          <button onClick=${analyseFood} disabled=${!foodText.trim()} style=${{
             flex:2,padding:"10px 0",borderRadius:12,border:`1px solid ${T.accentBorder}`,
             background:T.accentGlow,color:T.accent,cursor:"pointer",
             fontSize:13,fontWeight:800,fontFamily:"inherit",
-            opacity:(analyzing||(!foodText.trim()&&!imgData))?0.4:1,
-          }}>${analyzing?"Analysing…":"✨ Analyse"}</button>
+            opacity:!foodText.trim()?0.4:1,
+          }}>Estimate</button>
         </div>
 
         <div style=${{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
@@ -5095,7 +5056,7 @@ function NutritionView({foodLogs,macroTargets,onUpsertFoodLog,tasks,settings,onU
       ${aiSource||manualMode?html`
         ${aiSource?html`
           <div style=${{display:"flex",alignItems:"center",gap:6,marginBottom:10}}>
-            <div style=${{fontSize:10,fontWeight:800,color:T.green,background:T.greenGlow,border:`1px solid ${T.greenBorder}`,borderRadius:6,padding:"2px 8px",letterSpacing:0.4}}>✓ AI estimated</div>
+            <div style=${{fontSize:10,fontWeight:800,color:T.green,background:T.greenGlow,border:`1px solid ${T.greenBorder}`,borderRadius:6,padding:"2px 8px",letterSpacing:0.4}}>✓ Estimated</div>
             <div style=${{fontSize:10,color:T.muted}}>Tap to adjust</div>
           </div>`:null}
         <div style=${{marginBottom:10}}>
@@ -5711,7 +5672,8 @@ function App(){
       const[inbox,ws]=await Promise.all([api("/api/inbox"),api("/api/workout")]);
       setState(s=>{
         const r=applyInbox(s,inbox),w=ingestWorkouts(r.state.tasks,Array.isArray(ws)?ws:[]),n=r.n+w.n;
-        if(n||manual)setTimeout(()=>showToast(n?`${n} update${n>1?"s":""} from your iPhone & Watch`:"Up to date"),300);
+        if(r.sug)setTimeout(()=>showToast("Claude sent suggestions. Open Coach to review"),300);
+        else if(n||manual)setTimeout(()=>showToast(n?`${n} update${n>1?"s":""} from your iPhone & Watch`:"Up to date"),300);
         return{...r.state,tasks:w.list,workouts:ws,lastWorkoutSync:ws.length?Date.now():s.lastWorkoutSync};
       });
       _saveBuf.pulled=true;flushLocalSave();
@@ -5964,7 +5926,7 @@ function App(){
         ${view==="journal"?html`<${JournalView} state=${state} mut=${mut} onPlan=${()=>setPlanOpen(true)} profile=${state.settings?.profile} weeklyGoals=${state.weeklyGoals||{}} weeklyReviews=${state.weeklyReviews||{}} onSaveGoal=${upsertWeeklyGoal} tasks=${state.tasks} notes=${state.notes||{}} onUpsertNote=${upsertNote} healthLogs=${state.healthLogs||{}} onUpsertLog=${upsertHealthLog} onBulkEditTasks=${bulkEditTasks}/>`:""}
         ${view==="body"?html`<${BodyView} bodyMap=${state.healthLogs?.[todayISO()]?.bodyMap||{}} onUpdateBodyMap=${zones=>upsertHealthLog(todayISO(),{bodyMap:{zones}})}/>`:""}
         ${view==="settings"?html`<${SettingsView} settings=${state.settings} syncStatus=${syncStatus} state=${state} onSync=${()=>pull(true)}
-          onRestore=${c=>{const{savedAt,...rest}=c;setState(s=>({...s,...rest}));}} onOpenWatchSetup=${()=>setWatchSheet(true)}
+          onRestore=${c=>{const{savedAt,snapshot,...rest}=c;setState(s=>({...s,...rest}));}} onOpenWatchSetup=${()=>setWatchSheet(true)}
           trainingPlans=${state.trainingPlans||[]} tasks=${state.tasks}
           onUpsertPlan=${upsertPlan} onDeletePlan=${deletePlan}
           onUpdate=${changes=>mut(s=>({settings:{...s.settings,...changes}}))}

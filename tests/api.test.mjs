@@ -1,17 +1,16 @@
 import test, { after } from "node:test"; import assert from "node:assert/strict"; import http from "node:http";
-// Fake Upstash REST + fake Anthropic on one local server
-const mem = new Map(); let claude = null, lastReq = null;
+// Fake Upstash REST
+const mem = new Map(); 
 const cmd = ([c, k, ...a]) => { switch (c.toLowerCase()) {
   case "get": return mem.get(k) ?? null; case "set": mem.set(k, a[0]); return "OK"; case "exists": return +mem.has(k);
   case "hset": { const h = mem.get(k) || {}; for (let i = 0; i < a.length; i += 2) h[a[i]] = a[i + 1]; mem.set(k, h); return a.length / 2; }
   case "hgetall": return Object.entries(mem.get(k) || {}).flat(); case "hdel": { const h = mem.get(k) || {}; let n = 0; for (const f of a) if (f in h) { delete h[f]; n++; } return n; } } throw Error(c); };
 const srv = http.createServer(async (q, r) => { let s = ""; for await (const c of q) s += c; r.setHeader("content-type", "application/json");
-  if (q.url.startsWith("/v1/")) { lastReq = { url: q.url, headers: q.headers, body: s && JSON.parse(s) }; r.statusCode = claude.status || 200; return r.end(JSON.stringify(claude.body)); }
   const j = JSON.parse(s); r.end(JSON.stringify(q.url.includes("pipeline") ? j.map(c => ({ result: cmd(c) })) : { result: cmd(j) })); });
 await new Promise(r => srv.listen(0, r)); after(() => srv.close());
 const base = `http://127.0.0.1:${srv.address().port}`;
-Object.assign(process.env, { KV_REST_API_URL: base, KV_REST_API_TOKEN: "t", ANTHROPIC_BASE_URL: base, ANTHROPIC_API_KEY: "sk-test" }); delete process.env.SK_TOKEN;
-const api = {}; for (const n of ["sync", "inbox", "health", "workout", "coach", "status", "scriptable", "nutrition"]) api[n] = (await import(`../api/${n}.js`)).default;
+Object.assign(process.env, { KV_REST_API_URL: base, KV_REST_API_TOKEN: "t" }); delete process.env.SK_TOKEN;
+const api = {}; for (const n of ["sync", "inbox", "health", "workout", "mcp", "status", "scriptable"]) api[n] = (await import(`../api/${n}.js`)).default;
 async function call(n, { method = "GET", query = {}, body, key = "secret", headers = {} } = {}) { let out, code; const res = { setHeader() {}, status(c) { code = c; return res; }, json(o) { out = o; return res; }, send(o) { out = o; return res; }, end(o) { out = o; return res; } };
   await api[n]({ method, query, body, headers: { ...(key ? { "x-app-key": key } : {}), ...headers } }, res); return { code, out }; }
 const P = (body, query) => ({ method: "POST", body, query });
@@ -38,23 +37,19 @@ test("health readings merge per day; workouts dedupe and tolerate Shortcut forma
   await call("workout", { query: w }); await call("workout", { query: w }); const ws = (await call("workout")).out; assert.equal(ws.length, 1); assert.equal(ws[0].duration, 42); assert.equal(ws[0].calories, 412.6);
   await call("inbox", P({ busy: [{ date: d, start: "09:00", end: "10:00", title: "X" }, { date: d, start: "11:00", end: "10:00" }] })); assert.equal((await call("inbox")).out.busy.events.length, 1);
 });
-const msg = (o, stop = "end_turn") => ({ body: { id: "m", type: "message", role: "assistant", model: "x", content: [{ type: "thinking", thinking: "", signature: "s" }, { type: "text", text: typeof o === "string" ? o : JSON.stringify(o) }], stop_reason: stop, usage: { input_tokens: 1, output_tokens: 1 } } });
-test("coach sends the conversation and snapshot, returns proposals", async () => {
-  claude = msg({ reply: "Hi", proposals: [{ type: "delete_task", task_id: "a" }] });
-  const r = await call("coach", P({ messages: [{ role: "assistant", content: "greeting" }, { role: "user", content: "one" }, { role: "assistant", content: "two" }, { role: "user", content: "three" }], context: { today: "2027-01-04" } }));
-  assert.deepEqual(r.out, { reply: "Hi", proposals: [{ type: "delete_task", task_id: "a" }] });
-  const b = lastReq.body; assert.deepEqual(b.messages.map(m => m.role), ["user", "assistant", "user"]); assert.match(b.messages[2].content[1].text, /2027-01-04/);
-  assert.equal(b.model, "claude-opus-5-6"); assert.equal(b.output_config.format.type, "json_schema"); assert.equal(lastReq.headers.authorization, "Bearer sk-test");
-  const walk = s => { if (s?.type === "object") { assert.equal(s.additionalProperties, false); for (const k of s.required) assert.ok(k in s.properties); Object.values(s.properties).forEach(walk); } s?.anyOf?.forEach(walk); if (s?.items) walk(s.items); }; walk(b.output_config.format.schema);
-  assert.equal((await call("coach", P({ messages: [] }))).code, 400);
-});
-test("coach explains what's wrong instead of hiding it", async () => {
-  const err = (status, type, message) => ({ status, body: { type: "error", error: { type, message } } }), ask = () => call("coach", P({ messages: [{ role: "user", content: "x" }] }));
-  claude = err(401, "authentication_error", "invalid x-api-key"); let r = await ask(); assert.equal(r.code, 502); assert.match(r.out.error, /rejected the API key/);
-  claude = err(400, "invalid_request_error", "Your credit balance is too low to access the Anthropic API."); r = await ask(); assert.match(r.out.error, /out of credit/);
-  claude = msg({ reply: "x", proposals: [] }, "refusal"); r = await ask(); assert.match(r.out.error, /declined/);
-  claude = err(401, "authentication_error", "bad"); r = await call("status"); assert.deepEqual([r.out.storage, r.out.coach], [true, false]); assert.match(r.out.coachError, /rejected/);
-  claude = { body: { id: "claude-opus-5-6", type: "model" } }; assert.equal((await call("status")).out.coach, true);
+const rpc = (method, params, id = 1) => call("mcp", { method: "POST", key: null, headers: { "x-api-key": "secret" }, body: { jsonrpc: "2.0", ...(id == null ? {} : { id }), method, params } });
+const tool = async (name, args) => (await rpc("tools/call", { name, arguments: args })).out.result;
+test("Claude connector: handshake, read, and suggestions that only queue", async () => {
+  assert.equal((await call("mcp", { method: "GET" })).code, 405);
+  assert.equal((await rpc("initialize", { protocolVersion: "2025-06-18" })).out.result.protocolVersion, "2025-06-18"); assert.equal((await rpc("initialize", { protocolVersion: "1999" })).out.result.protocolVersion, "2025-11-25");
+  assert.equal((await rpc("notifications/initialized", {}, null)).code, 202); assert.equal((await rpc("nope")).out.error.code, -32601);
+  assert.deepEqual((await rpc("tools/list")).out.result.tools.map(t => t.name), ["get_planner", "suggest_changes"]);
+  await call("sync", P({ tasks: [{ id: "a", title: "A" }] })); assert.equal((await tool("get_planner")).isError, true);
+  await call("sync", P({ tasks: [{ id: "a", title: "A" }], snapshot: { tasks: ["A"] }, savedAt: Date.now(), tz: "Europe/London" }));
+  assert.equal((await tool("suggest_changes", { message: "Rest", changes: [{ type: "delete_task", task_id: "a", evil: 1 }, { type: "wipe" }, { type: "constructor" }] })).isError, undefined);
+  assert.equal((await tool("suggest_changes", { message: "x", changes: [{ type: "wipe" }] })).isError, true);
+  assert.equal((await call("sync")).out.tasks.length, 1); assert.deepEqual((await call("inbox")).out.items.map(i => i.changes), [[{ type: "delete_task", task_id: "a" }]]);
+  const p = JSON.parse((await tool("get_planner")).content[0].text); assert.deepEqual(p.planner, { tasks: ["A"] }); assert.equal(p.waitingForApproval.length, 1);
 });
 test("widget download has the address and key filled in", async () => {
   const f = JSON.parse((await call("scriptable", { headers: { host: "app.example" } })).out);

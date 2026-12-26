@@ -2,9 +2,6 @@
   "functions": {
     "api/scriptable.js": {
       "includeFiles": "widget.js"
-    },
-    "api/coach.js": {
-      "maxDuration": 60
     }
   },
   "headers": [
